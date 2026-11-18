@@ -150,11 +150,71 @@ pub(crate) fn boundary_strength(current: FieldEntry, neighbor: FieldEntry) -> u8
     }
 }
 
+/// What temporal motion vector prediction (§8.5.3.2.8–9) reads: the motion
+/// of the collocated picture and the picture distances that scale it.
+#[derive(Clone, Copy)]
+pub(crate) struct Temporal<'a> {
+    /// The collocated picture's motion, one entry per 16×16 luma block (the
+    /// entry of the block's top-left 4×4, as the decoder stores it).
+    pub(crate) field: &'a [FieldEntry],
+    /// Entries per row of `field`.
+    pub(crate) stride: usize,
+    /// POC of the collocated picture minus that of each of its lists'
+    /// pictures.
+    pub(crate) col_distance: [i32; 2],
+    /// POC of the current picture minus that of each of its lists' pictures.
+    pub(crate) distance: [i32; 2],
+    /// `collocated_from_l0_flag`.
+    pub(crate) from_l0: bool,
+    /// NoBackwardPredFlag: no reference picture follows the current one.
+    pub(crate) no_backward: bool,
+    /// Coded picture size in luma samples.
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl Temporal<'_> {
+    /// The temporal vector for list `list` of the `w`×`h` prediction
+    /// unit at (`x`, `y`), towards the picture at index 0 of that list: from
+    /// the block below-right of the unit if that lies in the same CTB row
+    /// and the picture, otherwise or failing that from the one at its centre.
+    pub(crate) fn mv(&self, x: i32, y: i32, w: i32, h: i32, list: usize) -> Option<Mv> {
+        let at = |cx: i32, cy: i32| -> Option<Mv> {
+            let entry = *self
+                .field
+                .get((cy as usize >> 4) * self.stride + (cx as usize >> 4))?;
+            let pu = Motion::unpack(entry)?.pu;
+            // The collocated block's own list: its only one, or with two the
+            // target list when nothing is predicted backwards, else the one
+            // `collocated_from_l0_flag` names.
+            let from = match pu.pred {
+                [false, _] => 1,
+                [true, false] => 0,
+                _ if self.no_backward => list,
+                _ => usize::from(self.from_l0),
+            };
+            let (td, tb) = (self.col_distance[from], self.distance[list]);
+            Some(if td == tb {
+                pu.mv[from]
+            } else {
+                scale_mv(pu.mv[from], tb, td)
+            })
+        };
+        let (right, below) = (x + w, y + h);
+        let corner = (y >> 6 == below >> 6
+            && (below as usize) < self.height
+            && (right as usize) < self.width)
+            .then(|| at(right, below))
+            .flatten();
+        corner.or_else(|| at(x + w / 2, y + h / 2))
+    }
+}
+
 /// Merge candidate list of a `size`×`size` PART_2Nx2N prediction unit at
-/// (`x`, `y`) (§8.5.3.2.2–5), with no temporal candidate and
-/// `Log2ParMrgLevel` 2: the spatial candidates A1, B1, B0, A0, B2 after
-/// pruning; in a B slice the combined bi-predictive candidates; then zero
-/// vectors (bi-predictive in a B slice).
+/// (`x`, `y`) (§8.5.3.2.2–5) with `Log2ParMrgLevel` 2: the spatial
+/// candidates A1, B1, B0, A0, B2 after pruning; the temporal candidate when
+/// `temporal` is given; in a B slice the combined bi-predictive candidates;
+/// then zero vectors (bi-predictive in a B slice).
 ///
 /// `motion(x, y)` is the motion of the inter block covering that sample, or
 /// `None` when it is intra, outside the picture or not yet decoded.
@@ -164,12 +224,40 @@ pub(crate) fn merge_candidates(
     size: usize,
     b_slice: bool,
     motion: &dyn Fn(i32, i32) -> Option<PuMotion>,
+    temporal: Option<&Temporal<'_>>,
 ) -> [PuMotion; MAX_MERGE_CAND] {
-    let (x, y, n) = (x as i32, y as i32, size as i32);
-    let a1 = motion(x - 1, y + n - 1);
-    let b1 = motion(x + n - 1, y - 1);
-    let b0 = motion(x + n, y - 1);
-    let a0 = motion(x - 1, y + n);
+    merge_candidates_pu(x, y, size, size, None, b_slice, motion, temporal)
+}
+
+/// The neighbor a second prediction unit must not merge with, because it is
+/// the first unit of the same CU and merging would make the two one unit
+/// (§8.5.3.2.3): to the left in PART_Nx2N, above in PART_2NxN.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoMerge {
+    Left,
+    Above,
+}
+
+/// [`merge_candidates`] for a `w`×`h` prediction unit (16×16 luma samples or
+/// more between its two sides, so bi-prediction is allowed); `no_merge` for
+/// the second unit of its CU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_candidates_pu(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    no_merge: Option<NoMerge>,
+    b_slice: bool,
+    motion: &dyn Fn(i32, i32) -> Option<PuMotion>,
+    temporal: Option<&Temporal<'_>>,
+) -> [PuMotion; MAX_MERGE_CAND] {
+    debug_assert!(w + h > 12, "8×4 and 4×8 units may not be bi-predicted");
+    let (x, y, w, h) = (x as i32, y as i32, w as i32, h as i32);
+    let a1 = motion(x - 1, y + h - 1).filter(|_| no_merge != Some(NoMerge::Left));
+    let b1 = motion(x + w - 1, y - 1).filter(|_| no_merge != Some(NoMerge::Above));
+    let b0 = motion(x + w, y - 1);
+    let a0 = motion(x - 1, y + h);
     let b2 = motion(x - 1, y - 1);
     // Each candidate is compared with specific earlier *neighbors* (whether
     // or not those survived their own pruning).
@@ -192,6 +280,22 @@ pub(crate) fn merge_candidates(
     for pu in spatial.into_iter().chain([b2]).flatten() {
         if count < MAX_MERGE_CAND {
             list[count] = pu;
+            count += 1;
+        }
+    }
+    if count < MAX_MERGE_CAND
+        && let Some(temporal) = temporal
+    {
+        let l0 = temporal.mv(x, y, w, h, 0);
+        let l1 = b_slice.then(|| temporal.mv(x, y, w, h, 1)).flatten();
+        let col = match (l0, l1) {
+            (Some(l0), Some(l1)) => Some(PuMotion::bi(l0, l1)),
+            (Some(l0), None) => Some(PuMotion::uni(0, l0)),
+            (None, Some(l1)) => Some(PuMotion::uni(1, l1)),
+            (None, None) => None,
+        };
+        if let Some(col) = col {
+            list[count] = col;
             count += 1;
         }
     }
@@ -230,7 +334,8 @@ fn scale_mv(mv: Mv, tb: i32, td: i32) -> Mv {
 }
 
 /// AMVP predictors (§8.5.3.2.6–7) for list `list` of a `size`×`size`
-/// PART_2Nx2N prediction unit at (`x`, `y`), without a temporal candidate.
+/// PART_2Nx2N prediction unit at (`x`, `y`); with `temporal`, the temporal
+/// candidate stands in when the neighbors give fewer than two.
 ///
 /// `motion(x, y)` is as for [`merge_candidates`]. `distance[X]` is the POC
 /// of the current picture minus that of the picture in list X: a neighbor
@@ -244,8 +349,24 @@ pub(crate) fn amvp_predictors(
     list: usize,
     distance: [i32; 2],
     motion: &dyn Fn(i32, i32) -> Option<PuMotion>,
+    temporal: Option<&Temporal<'_>>,
 ) -> [Mv; 2] {
-    let (x, y, n) = (x as i32, y as i32, size as i32);
+    amvp_predictors_pu(x, y, size, size, list, distance, motion, temporal)
+}
+
+/// [`amvp_predictors`] for a `w`×`h` prediction unit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn amvp_predictors_pu(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    list: usize,
+    distance: [i32; 2],
+    motion: &dyn Fn(i32, i32) -> Option<PuMotion>,
+    temporal: Option<&Temporal<'_>>,
+) -> [Mv; 2] {
+    let (x, y, w, h) = (x as i32, y as i32, w as i32, h as i32);
     let other = 1 - list;
     let same_picture = distance[0] == distance[1];
     // A vector that needs no scaling: the target list's own, or the other
@@ -272,10 +393,10 @@ pub(crate) fn amvp_predictors(
         }
     };
     // A0, A1 to the left; B0, B1, B2 above.
-    let left = [motion(x - 1, y + n), motion(x - 1, y + n - 1)];
+    let left = [motion(x - 1, y + h), motion(x - 1, y + h - 1)];
     let above = [
-        motion(x + n, y - 1),
-        motion(x + n - 1, y - 1),
+        motion(x + w, y - 1),
+        motion(x + w - 1, y - 1),
         motion(x - 1, y - 1),
     ];
     let first = |blocks: &[Option<PuMotion>], pick: &dyn Fn(PuMotion) -> Option<Mv>| {
@@ -300,6 +421,15 @@ pub(crate) fn amvp_predictors(
     }
     if let Some(mv) = b
         && Some(mv) != a
+    {
+        preds[count] = mv;
+        count += 1;
+    }
+    // Not derived when the neighbors already gave two different vectors;
+    // otherwise it takes a free place, without being compared with them.
+    if count < 2
+        && !(a.is_some() && b.is_some() && a != b)
+        && let Some(mv) = temporal.and_then(|temporal| temporal.mv(x, y, w, h, list))
     {
         preds[count] = mv;
     }
@@ -625,6 +755,7 @@ fn fir<'a, const N: usize>(acc: &mut [i32], taps: &[i32; N], line: impl Fn(usize
 }
 
 /// Predict the `n`×`n` luma block at (`x`, `y`) displaced by `mv`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict_luma(
     plane: RefPlane<'_>,
@@ -637,6 +768,23 @@ pub(crate) fn predict_luma(
     out: &mut [u16],
     scratch: &mut InterpScratch,
 ) {
+    predict_luma_rect(plane, x, y, mv, n, n, bit_depth, rounding, out, scratch);
+}
+
+/// [`predict_luma`] for a `w`×`h` block.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_luma_rect(
+    plane: RefPlane<'_>,
+    x: usize,
+    y: usize,
+    mv: Mv,
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    rounding: Rounding,
+    out: &mut [u16],
+    scratch: &mut InterpScratch,
+) {
     let (fx, fy) = ((mv.0 & 3) as usize, (mv.1 & 3) as usize);
     interpolate(
         plane,
@@ -644,8 +792,8 @@ pub(crate) fn predict_luma(
         y as isize + isize::from(mv.1 >> 2),
         (fx != 0).then(|| &LUMA_FILTER[fx]),
         (fy != 0).then(|| &LUMA_FILTER[fy]),
-        n,
-        n,
+        w,
+        h,
         bit_depth,
         rounding,
         out,
@@ -771,16 +919,22 @@ pub(crate) fn block_sad(a: &[u16], b: &[u16], n: usize) -> u32 {
     sad(a, n, b, n, n, n)
 }
 
-/// SAD between the `n`×`n` block `src` and the block of `plane` whose top-left
+/// SAD between two `w`×`h` blocks, each in rows of `w`.
+#[inline]
+pub(crate) fn rect_sad(a: &[u16], b: &[u16], w: usize, h: usize) -> u32 {
+    sad(a, w, b, w, w, h)
+}
+
+/// SAD between the `w`×`h` block `src` and the block of `plane` whose top-left
 /// sample is (`x`, `y`); samples outside the plane repeat its border.
-fn sad_at(plane: RefPlane<'_>, src: &[u16], x: isize, y: isize, n: usize) -> u32 {
+fn sad_at(plane: RefPlane<'_>, src: &[u16], x: isize, y: isize, w: usize, h: usize) -> u32 {
     let (pw, ph) = (plane.width as isize, plane.height as isize);
-    if x >= 0 && y >= 0 && x + n as isize <= pw && y + n as isize <= ph {
+    if x >= 0 && y >= 0 && x + w as isize <= pw && y + h as isize <= ph {
         let start = y as usize * plane.width + x as usize;
-        return sad(src, n, &plane.data[start..], plane.width, n, n);
+        return sad(src, w, &plane.data[start..], plane.width, w, h);
     }
     let mut total = 0;
-    for (r, line) in src.chunks_exact(n).enumerate() {
+    for (r, line) in src.chunks_exact(w).take(h).enumerate() {
         let row = (y + r as isize).clamp(0, ph - 1) as usize * plane.width;
         for (c, &p) in line.iter().enumerate() {
             let q = plane.data[row + (x + c as isize).clamp(0, pw - 1) as usize];
@@ -855,7 +1009,29 @@ pub(crate) fn search(
     pred: &mut [u16],
     scratch: &mut InterpScratch,
 ) -> (Mv, f32) {
-    let src = &src[..n * n];
+    search_rect(
+        plane, src, x, y, n, n, bit_depth, weight, starts, mvp, lambda, pred, scratch,
+    )
+}
+
+/// [`search`] for a `w`×`h` block (`src` and `pred` in rows of `w`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_rect(
+    plane: RefPlane<'_>,
+    src: &[u16],
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    weight: Weight,
+    starts: &[Mv],
+    mvp: &[Mv; 2],
+    lambda: f32,
+    pred: &mut [u16],
+    scratch: &mut InterpScratch,
+) -> (Mv, f32) {
+    let src = &src[..w * h];
     let cost = |mv: Mv, pred: &mut [u16], scratch: &mut InterpScratch| -> f32 {
         let distortion = if (mv.0 | mv.1) & 3 == 0 && weight == Weight::UNIT {
             // Whole-sample position: compare against the plane directly.
@@ -863,20 +1039,21 @@ pub(crate) fn search(
                 x as isize + isize::from(mv.0 >> 2),
                 y as isize + isize::from(mv.1 >> 2),
             );
-            sad_at(plane, src, rx, ry, n)
+            sad_at(plane, src, rx, ry, w, h)
         } else {
-            predict_luma(
+            predict_luma_rect(
                 plane,
                 x,
                 y,
                 mv,
-                n,
+                w,
+                h,
                 bit_depth,
                 Rounding::Samples(weight),
                 pred,
                 scratch,
             );
-            sad(src, n, &pred[..n * n], n, n, n)
+            sad(src, w, &pred[..w * h], w, w, h)
         };
         distortion as f32 + lambda * mvd_bits(mv, mvp) as f32
     };
@@ -886,8 +1063,8 @@ pub(crate) fn search(
         let (px, py) = (x as i32 + (mv.0 >> 2), y as i32 + (mv.1 >> 2));
         mv.0.abs() <= i32::from(MV_LIMIT)
             && mv.1.abs() <= i32::from(MV_LIMIT)
-            && px >= -(n as i32)
-            && py >= -(n as i32)
+            && px >= -(w as i32)
+            && py >= -(h as i32)
             && px <= plane.width as i32
             && py <= plane.height as i32
     };
@@ -1030,6 +1207,89 @@ mod tests {
     /// The SIMD kernels against the scalar reference: every phase, block
     /// shape, bit depth, with and without weights, inside the picture and
     /// across each border.
+    /// A non-square unit takes its neighbors from its own corners, and the
+    /// second unit of a CU may not merge with the first.
+    #[test]
+    fn merge_candidates_of_a_second_unit_skip_the_first() {
+        let (left, above, corner) = (
+            PuMotion::uni(0, (4, 0)),
+            PuMotion::uni(0, (0, 8)),
+            PuMotion::uni(0, (12, 12)),
+        );
+        // The right half (8 wide, 16 high) of a 16×16 CU at (32, 32): its
+        // left neighbor (x 39) is the CU's first unit; above it (x 47, y 31)
+        // and above-left (x 39, y 31) are other CUs.
+        let motion = |x: i32, y: i32| match (x, y) {
+            (39, 47) => Some(left),
+            (47, 31) => Some(above),
+            (39, 31) => Some(corner),
+            _ => None,
+        };
+        let free = merge_candidates_pu(40, 32, 8, 16, None, false, &motion, None);
+        assert_eq!(free, [left, above, corner]);
+        let second = merge_candidates_pu(40, 32, 8, 16, Some(NoMerge::Left), false, &motion, None);
+        assert_eq!(second, [above, corner, PuMotion::uni(0, (0, 0))]);
+        // The lower half (16 wide, 8 high) of the same CU: above it (x 47,
+        // y 39) is the first unit, to its left (x 31, y 47) another CU.
+        let motion = |x: i32, y: i32| match (x, y) {
+            (31, 47) => Some(left),
+            (47, 39) => Some(above),
+            _ => None,
+        };
+        let second = merge_candidates_pu(32, 40, 16, 8, Some(NoMerge::Above), false, &motion, None);
+        assert_eq!(
+            second,
+            [left, PuMotion::uni(0, (0, 0)), PuMotion::uni(0, (0, 0))]
+        );
+        // AMVP has no such rule: the first unit's vector predicts the second's.
+        let preds = amvp_predictors_pu(32, 40, 16, 8, 0, [1, 1], &motion, None);
+        assert_eq!(preds, [(4, 0), (0, 8)]);
+    }
+
+    /// A rectangular search finds the vector a block was shifted by, and its
+    /// cost is the rectangular SAD plus the vector's bits.
+    #[test]
+    fn rectangular_search_follows_a_shift() {
+        let (w, h) = (96usize, 80usize);
+        let data: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                (128.0 + 60.0 * (0.21 * x).sin() + 50.0 * (0.17 * y + 0.05 * x).cos()) as u16
+            })
+            .collect();
+        let plane = RefPlane {
+            data: &data,
+            width: w,
+            height: h,
+        };
+        // A 16×8 block whose content sits 3 samples right and 2 down in the
+        // reference.
+        let (x, y, bw, bh) = (32usize, 24usize, 16usize, 8usize);
+        let src: Vec<u16> = (0..bh)
+            .flat_map(|r| (0..bw).map(move |c| (r, c)))
+            .map(|(r, c)| data[(y + 2 + r) * w + x + 3 + c])
+            .collect();
+        let mut pred = vec![0u16; bw * bh];
+        let mut scratch = InterpScratch::default();
+        let (mv, cost) = search_rect(
+            plane,
+            &src,
+            x,
+            y,
+            bw,
+            bh,
+            8,
+            Weight::UNIT,
+            &[],
+            &[(0, 0), (0, 0)],
+            1.0,
+            &mut pred,
+            &mut scratch,
+        );
+        assert_eq!(mv, (12, 8));
+        assert_eq!(cost, mvd_bits((12, 8), &[(0, 0), (0, 0)]) as f32);
+    }
+
     #[test]
     fn simd_interpolation_matches_scalar() {
         let (pw, ph) = (80usize, 72usize);
@@ -1330,7 +1590,8 @@ mod tests {
     #[test]
     fn merge_list_prunes_and_pads() {
         let l0 = |mv| PuMotion::uni(0, mv);
-        let m = |f: &dyn Fn(i32, i32) -> Option<PuMotion>| merge_candidates(16, 16, 8, false, f);
+        let m =
+            |f: &dyn Fn(i32, i32) -> Option<PuMotion>| merge_candidates(16, 16, 8, false, f, None);
         // Nothing available: zero vectors.
         assert_eq!(m(&field(None, None, None, None, None)), [l0((0, 0)); 3]);
         // B1 equal to A1 is pruned; B0 is compared with B1, not A1.
@@ -1352,7 +1613,8 @@ mod tests {
 
     #[test]
     fn b_slice_merge_list_combines_and_pads_with_bi_zero() {
-        let m = |f: &dyn Fn(i32, i32) -> Option<PuMotion>| merge_candidates(16, 16, 8, true, f);
+        let m =
+            |f: &dyn Fn(i32, i32) -> Option<PuMotion>| merge_candidates(16, 16, 8, true, f, None);
         let zero = PuMotion::bi((0, 0), (0, 0));
         assert_eq!(m(&field(None, None, None, None, None)), [zero; 3]);
         // One candidate: nothing to combine.
@@ -1388,7 +1650,7 @@ mod tests {
     #[test]
     fn amvp_takes_own_list_first_and_scales_the_other() {
         let amvp = |list, distance, f: &dyn Fn(i32, i32) -> Option<PuMotion>| {
-            amvp_predictors(16, 16, 8, list, distance, f)
+            amvp_predictors(16, 16, 8, list, distance, f, None)
         };
         let l0 = |mv| Some(PuMotion::uni(0, mv));
         let l1 = |mv| Some(PuMotion::uni(1, mv));
@@ -1688,7 +1950,7 @@ mod tests {
             let src: Vec<u16> = data[..n * n].to_vec();
             let start = std::time::Instant::now();
             for i in 0..reps {
-                sink += u64::from(sad_at(plane, &src, (64 + i % 32) as isize, 64, n));
+                sink += u64::from(sad_at(plane, &src, (64 + i % 32) as isize, 64, n, n));
             }
             let ns = start.elapsed().as_nanos() as f64 / reps as f64;
             eprintln!(

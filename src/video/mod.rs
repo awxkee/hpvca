@@ -149,6 +149,364 @@ pub struct VideoConfig {
     pub picture_hash: bool,
     /// How much of the mode decision to spend on P and B pictures.
     pub preset: VideoPreset,
+    /// What decides the quantization of each picture.
+    pub rate_control: RateControl,
+}
+
+/// What decides how finely pictures are quantized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateControl {
+    /// The quality of [`VideoConfig::base`], whatever bitrate it takes.
+    #[default]
+    ConstantQuality,
+    /// Aim for this many kilobits per second on average over the stream;
+    /// the quality setting is ignored. One pass, no buffer model: a short
+    /// stretch may run well above or below the average, and the first
+    /// seconds are the least accurate.
+    AverageBitrate { kbps: u32 },
+}
+
+/// Single-pass average-bitrate control.
+///
+/// The cheapest way to spend a bit budget is one quality throughout, so the
+/// control looks for the QP offset at which the stream as a whole comes out
+/// at the target and moves it only as its estimate of that improves. The
+/// estimate: a picture's bits are a factor times its lookahead complexity,
+/// halving for every [`RateState::QP_PER_HALVING`] of QP; one factor for
+/// keyframes and one for predicted pictures, both learned from the pictures
+/// coded so far. The pictures waiting in the lookahead and a share of the
+/// last keyframe make up the expected cost of a picture, and the surplus or
+/// deficit run up so far leans on the target.
+struct RateState {
+    /// Target bits per picture.
+    per_frame: f64,
+    /// Bits of surplus that halve what the next pictures may spend.
+    buffer: f64,
+    /// Pictures a keyframe's cost is spread over.
+    key_spread: f64,
+    /// Bits at offset 0 per unit of complexity, as sums of both, for
+    /// keyframes and for predicted pictures.
+    key: (f64, f64),
+    inter: (f64, f64),
+    /// Bits at offset 0 of the predicted pictures coded so far and how many
+    /// they are, both fading over [`RateState::HORIZON`].
+    past: (f64, f64),
+    /// Bits at offset 0 of the last keyframe.
+    last_key: f64,
+    /// Bits produced and targeted so far.
+    produced: f64,
+    targeted: f64,
+    /// QP of the configured quality, which `shift` is relative to.
+    base_qp: f64,
+    /// QP offset in force, on top of each picture's own.
+    shift: i8,
+    /// Luma samples per picture.
+    pixels: f64,
+    /// Decisions taken with predicted pictures already measured.
+    settled: u32,
+}
+
+impl RateState {
+    /// QP steps that halve a picture's bits.
+    const QP_PER_HALVING: f64 = 6.0;
+    /// Bits per complexity of predicted pictures against keyframes', until
+    /// the first of them have been coded.
+    const INTER_PRIOR: f64 = 0.35;
+    /// How much of the factors' history one more picture keeps: they follow
+    /// the content over a few seconds.
+    const MEMORY: f64 = 0.98;
+    /// How much of the average picture cost one more picture keeps: the
+    /// quality follows what the stream costs over ten seconds or so, not
+    /// what the next few pictures do.
+    const HORIZON: f64 = 0.996;
+    /// Most the QP moves from one decision to the next once settled.
+    const STEP: i8 = 2;
+
+    fn new(kbps: u32, frame_rate: (u32, u32), gop: &GopConfig, pixels: usize, base_qp: u8) -> Self {
+        let bitrate = f64::from(kbps.max(1)) * 1000.0;
+        let fps = f64::from(frame_rate.0.max(1)) / f64::from(frame_rate.1.max(1));
+        RateState {
+            per_frame: bitrate / fps,
+            buffer: 2.0 * bitrate,
+            // A keyframe pays for itself over its GOP, but nobody knows yet
+            // how long that will be: a few seconds at most.
+            key_spread: f64::from(gop.max_keyint.max(1)).min(4.0 * fps).max(1.0),
+            key: (0.0, 0.0),
+            inter: (0.0, 0.0),
+            past: (0.0, 0.0),
+            last_key: 0.0,
+            produced: 0.0,
+            targeted: 0.0,
+            base_qp: f64::from(base_qp),
+            shift: 0,
+            pixels: pixels as f64,
+            settled: 0,
+        }
+    }
+
+    /// Bits a picture coded under `shift` would take at offset 0.
+    fn at_zero(bits: f64, shift: i8) -> f64 {
+        bits * 2f64.powf(f64::from(shift) / Self::QP_PER_HALVING)
+    }
+
+    fn clamp_shift(&self, shift: f64) -> i8 {
+        let (low, high) = (8.0 - self.base_qp, 46.0 - self.base_qp);
+        shift.round().clamp(low.min(high), high) as i8
+    }
+
+    /// The offset to try a stream's first keyframe at, before anything is
+    /// known: what the bits per sample usually buy (QP 27 at 0.1 bit per
+    /// sample, 5.5 QP per halving).
+    fn first_guess(&mut self) -> i8 {
+        let bits_per_sample = self.per_frame / self.pixels.max(1.0);
+        let qp = 27.0 - 5.5 * (bits_per_sample / 0.1).log2();
+        self.shift = self.clamp_shift(qp - self.base_qp);
+        self.shift
+    }
+
+    /// Whether a keyframe has been measured.
+    fn knows_keyframes(&self) -> bool {
+        self.key.1 > 0.0
+    }
+
+    /// The offset for the next pictures. `key` is the complexity of the
+    /// keyframe about to be coded, if that is what comes next; `ahead` are
+    /// the complexities of the predicted pictures known to follow.
+    fn plan(&mut self, key: Option<f64>, ahead: impl Iterator<Item = f64>) -> i8 {
+        let key_factor = self.key.0 / self.key.1.max(1e-9);
+        let inter_factor = if self.inter.1 > 0.0 {
+            self.inter.0 / self.inter.1
+        } else {
+            Self::INTER_PRIOR * key_factor
+        };
+        let (mut sum, mut count) = (0.0, 0usize);
+        for complexity in ahead {
+            sum += complexity;
+            count += 1;
+        }
+        // What a predicted picture costs on average: those coded, and those
+        // the lookahead shows.
+        let inter_cost = (self.past.0 + inter_factor * sum) / (self.past.1 + count as f64).max(1.0);
+        let key_cost = key.map_or(self.last_key, |complexity| key_factor * complexity);
+        let cost = inter_cost + key_cost / self.key_spread;
+        let surplus = (self.produced - self.targeted) / self.buffer;
+        let budget = self.per_frame / (1.0 + surplus).clamp(0.5, 2.0);
+        let wanted = Self::QP_PER_HALVING * (cost.max(1.0) / budget).log2();
+        let mut shift = self.clamp_shift(wanted);
+        // The first decisions rest on one keyframe and a prior: free to
+        // move. After that the estimate only drifts, and so does the QP.
+        if self.settled >= 2 {
+            shift = shift.clamp(
+                self.shift.saturating_sub(Self::STEP),
+                self.shift.saturating_add(Self::STEP),
+            );
+        }
+        if self.inter.1 > 0.0 {
+            self.settled += 1;
+        }
+        self.shift = shift;
+        shift
+    }
+
+    /// Learn from a keyframe coded under `shift` without counting its bits:
+    /// a trial that may be coded again.
+    fn learn_key(&mut self, bytes: usize, complexity: f64, shift: i8) {
+        let bits = Self::at_zero(bytes as f64 * 8.0, shift);
+        self.key = (bits, complexity.max(1e-3));
+        self.last_key = bits;
+    }
+
+    /// Record a picture coded under the offset in force.
+    fn account(&mut self, bytes: usize, key: bool, complexity: f64) {
+        let bits = bytes as f64 * 8.0;
+        let zero = Self::at_zero(bits, self.shift);
+        let complexity = complexity.max(1e-3);
+        if key {
+            self.key = (
+                self.key.0 * Self::MEMORY + zero,
+                self.key.1 * Self::MEMORY + complexity,
+            );
+            self.last_key = zero;
+        } else {
+            self.inter = (
+                self.inter.0 * Self::MEMORY + zero,
+                self.inter.1 * Self::MEMORY + complexity,
+            );
+            self.past = (
+                self.past.0 * Self::HORIZON + zero,
+                self.past.1 * Self::HORIZON + 1.0,
+            );
+        }
+        self.produced += bits;
+        self.targeted += self.per_frame;
+    }
+}
+
+/// Whether B pictures pay on the content at hand, found out by trying.
+///
+/// Most content codes smaller with B pictures between anchors several
+/// frames apart. Some does not: where pictures two frames apart already
+/// predict each other poorly (fine texture under a moving camera, water),
+/// the far anchors and the B pictures between them cost more than a chain of
+/// P pictures would. The lookahead's costs do not tell the two apart
+/// reliably, so the encoder measures: after a keyframe it codes one stretch
+/// with B pictures and one without, compares what they cost, keeps the
+/// cheaper, and tries the other again every so often.
+///
+/// The two kinds land at different qualities (B pictures are quantized
+/// more coarsely on purpose), so neither bits nor distortion alone compares
+/// them, and a sum of the two at the encoder's own lambda does not either:
+/// on quiet content most of the distortion is not for sale at that price.
+/// What a stretch costs is its rate at a common distortion — rate times the
+/// square root of distortion, since six QP steps halve the one and
+/// quadruple the other.
+struct BAdapt {
+    /// Frames from anchor to anchor with B pictures.
+    full: usize,
+    /// Whether the stretch being coded is P pictures only.
+    p_only: bool,
+    /// Squared error, bits and frames of the current stretch, and the cost
+    /// of the last finished stretch of each kind (B pictures, P only).
+    stretch: (f64, f64, usize),
+    known: [Option<f64>; 2],
+    /// Frames the current stretch still runs.
+    left: usize,
+    /// Frames the winner is kept before the other is tried again.
+    hold: usize,
+    /// Which kind won the last comparison (`true`: P pictures only).
+    winner: Option<bool>,
+    /// Running share of a frame that the frame two before it fails to
+    /// predict, as the lookahead sees it; none seen yet is 0.
+    two_apart: f64,
+}
+
+impl BAdapt {
+    /// Frames the winner is first kept for; doubled each time it wins
+    /// again, up to [`BAdapt::MAX_HOLD`].
+    const HOLD: usize = 48;
+    const MAX_HOLD: usize = 240;
+    /// P pictures only are taken when they cost less than this share of
+    /// what B pictures cost: the two stretches are different frames, so a
+    /// small difference means nothing, and B pictures are the safer default.
+    const P_MARGIN: f64 = 0.9;
+
+    fn new(full: usize) -> Self {
+        BAdapt {
+            full,
+            p_only: false,
+            stretch: (0.0, 0.0, 0),
+            known: [None, None],
+            left: full,
+            hold: Self::HOLD,
+            winner: None,
+            two_apart: 0.0,
+        }
+    }
+
+    /// P pictures only are not even tried while frames two apart predict
+    /// each other better than this (see [`BAdapt::note_two_apart`]): B
+    /// pictures then win, and a trial would only cost. Of ten clips, the
+    /// one where P pictures win scores 0.63; the others 0.01 to 0.57, and
+    /// only those above 0.45 are close calls.
+    const TRIAL_FROM: f64 = 0.42;
+
+    fn note_two_apart(&mut self, share: f64) {
+        self.two_apart = if self.two_apart == 0.0 {
+            share
+        } else {
+            0.5 * self.two_apart + 0.5 * share
+        };
+    }
+
+    /// Frames from one anchor to the next for the mini-GOP being gathered.
+    fn mini_len(&self) -> usize {
+        if self.p_only { 1 } else { self.full }
+    }
+
+    /// A keyframe starts the trial over: what follows may be other content.
+    fn restart(&mut self) {
+        *self = BAdapt::new(self.full);
+    }
+
+    /// Record `frames` pictures coded with `error` squared error in `bits`
+    /// bits between them.
+    fn record(&mut self, error: f64, bits: f64, frames: usize) {
+        self.stretch.0 += error;
+        self.stretch.1 += bits;
+        self.stretch.2 += frames;
+        self.left = self.left.saturating_sub(frames);
+        if self.left > 0 {
+            return;
+        }
+        let (error, bits, frames) = self.stretch;
+        let frames = frames.max(1) as f64;
+        self.known[usize::from(self.p_only)] = Some(bits / frames * (error / frames).sqrt());
+        self.stretch = (0.0, 0.0, 0);
+        match self.known {
+            [Some(b), Some(p)] => {
+                let p_wins = p < Self::P_MARGIN * b;
+                // The same winner as last time is checked less often.
+                self.hold = if self.winner == Some(p_wins) {
+                    (self.hold * 2).min(Self::MAX_HOLD)
+                } else {
+                    Self::HOLD
+                };
+                self.winner = Some(p_wins);
+                self.p_only = p_wins;
+                // The loser is measured afresh when it is tried again.
+                self.known[usize::from(!p_wins)] = None;
+                self.left = self.hold;
+            }
+            // B pictures on content they suit: no trial of anything else,
+            // just a look again after the next mini-GOP.
+            _ if !self.p_only && self.two_apart < Self::TRIAL_FROM => {
+                self.left = self.full;
+            }
+            // Only this kind is measured: try the other for one mini-GOP's
+            // worth of frames.
+            _ => {
+                self.p_only = !self.p_only;
+                self.left = self.full;
+            }
+        }
+    }
+}
+
+/// Squared error of the luma of `recon` against `frame`.
+fn luma_sse(frame: &Yuv, recon: &ReconFrame) -> f64 {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let stride = width.next_multiple_of(8);
+    let mut sum = 0u64;
+    for (source, coded) in frame
+        .y
+        .chunks_exact(width)
+        .zip(recon.y.chunks_exact(stride))
+        .take(height)
+    {
+        sum += source
+            .iter()
+            .zip(coded)
+            .map(|(&a, &b)| {
+                let d = u64::from(a.abs_diff(b));
+                d * d
+            })
+            .sum::<u64>();
+    }
+    sum as f64
+}
+
+/// How hard `pending` is to code as a keyframe or as a predicted picture:
+/// the lookahead's prediction error per analysis block, or 1 without one.
+fn complexity(pending: &Pending, key: bool) -> f64 {
+    let blocks = &pending.info.0;
+    if blocks.is_empty() {
+        return 1.0;
+    }
+    let sum: f32 = blocks
+        .iter()
+        .map(|block| if key { block.intra } else { block.inter })
+        .sum();
+    f64::from(sum) / blocks.len() as f64
 }
 
 /// How thoroughly P and B pictures are searched.
@@ -171,6 +529,7 @@ impl Default for VideoConfig {
             lookahead: 16,
             picture_hash: false,
             preset: VideoPreset::default(),
+            rate_control: RateControl::default(),
         }
     }
 }
@@ -288,6 +647,11 @@ struct Format {
 /// See the [module documentation](self) for what the encoder does not do yet.
 pub struct VideoEncoder {
     cfg: VideoConfig,
+    /// Average-bitrate control, when that is what the stream is coded to.
+    rate: Option<RateState>,
+    /// The trial of B pictures against P pictures only, when the structure
+    /// has B pictures.
+    adapt: Option<BAdapt>,
     width: u32,
     height: u32,
     seq: SeqInfo,
@@ -483,6 +847,17 @@ impl VideoEncoder {
             poc: 0,
             dpb: Vec::new(),
             spare: Vec::new(),
+            adapt: (mini_len > 1).then(|| BAdapt::new(mini_len)),
+            rate: match cfg.rate_control {
+                RateControl::ConstantQuality => None,
+                RateControl::AverageBitrate { kbps } => Some(RateState::new(
+                    kbps,
+                    cfg.frame_rate,
+                    &cfg.gop,
+                    width as usize * height as usize,
+                    crate::hevc::quality_to_qp(cfg.base.quality),
+                )),
+            },
             packets: VecDeque::new(),
             display_pts: VecDeque::new(),
             last_pts: None,
@@ -686,6 +1061,17 @@ impl VideoEncoder {
             return self.code_key(&placed);
         }
         placed.from_anchor = self.predict_from_anchor(&placed);
+        if self.mini.len() == 1
+            && let (Some(adapt), Some(from_anchor)) = (&mut self.adapt, &placed.from_anchor)
+        {
+            // How much of the frame the anchor two frames back fails to
+            // predict, against predicting it from itself.
+            let direct: f32 = from_anchor.info.iter().map(|b| b.inter).sum();
+            let intra: f32 = placed.frame.info.0.iter().map(|b| b.intra).sum();
+            if intra > 0.0 {
+                adapt.note_two_apart(f64::from(direct / intra));
+            }
+        }
         if self.far_anchor_is_worse(&placed) {
             // The frame opens the next mini-GOP, right after its new anchor.
             self.code_mini_gop()?;
@@ -695,7 +1081,8 @@ impl VideoEncoder {
             prior.from_anchor = None;
         }
         self.mini.push(placed);
-        if self.mini.len() >= self.mini_len {
+        let mini_len = self.adapt.as_ref().map_or(self.mini_len, BAdapt::mini_len);
+        if self.mini.len() >= mini_len {
             self.code_mini_gop()?;
         }
         Ok(())
@@ -734,6 +1121,13 @@ impl VideoEncoder {
         let Some(first) = frames.first() else {
             return Ok(());
         };
+        // One rate decision for the pictures coded together, from them and
+        // from what the lookahead holds after them.
+        let pending = &self.pending;
+        let rate_shift = self.rate.as_mut().map_or(0, |rate| {
+            let coming = frames.iter().map(|placed| &placed.frame).chain(pending);
+            rate.plan(None, coming.map(|frame| complexity(frame, false)))
+        });
         let anchor = first.poc - 1;
         let plans = if self.mini_len > 1 {
             gop::mini_gop(anchor, frames.len() as u32)
@@ -760,6 +1154,8 @@ impl VideoEncoder {
         let mut coded: Vec<Option<(Vec<u8>, FrameKind)>> = plans.iter().map(|_| None).collect();
         let mut left: Vec<usize> = (0..plans.len()).collect();
         let mut failure = None;
+        // What [`BAdapt`] compares.
+        let (mut trial_error, mut trial_bits) = (0.0, 0.0);
         while !left.is_empty() && failure.is_none() {
             let have = |poc: u32| held.iter().find(|pic| pic.poc == poc);
             let references = |plan: &gop::FramePlan| {
@@ -790,7 +1186,9 @@ impl VideoEncoder {
                 let plan = &plans[index];
                 let placed = frame_for(plan);
                 let (l0, l1) = references(plan).expect("checked above");
-                Self::encode_inter(stream, shortcuts, pool, placed, plan, l0, l1, recon)
+                Self::encode_inter(
+                    stream, shortcuts, rate_shift, pool, placed, plan, l0, l1, recon,
+                )
             };
             if jobs.len() == 1 {
                 for (index, slot, recon) in jobs {
@@ -809,6 +1207,10 @@ impl VideoEncoder {
                     Ok((mut data, recon, kind)) => {
                         let plan = &plans[index];
                         let pending = &frame_for(plan).frame;
+                        if self.adapt.is_some() {
+                            trial_error += luma_sse(&pending.frame, &recon);
+                            trial_bits += (data.len() * 8) as f64;
+                        }
                         if self.cfg.picture_hash {
                             write_annex_b(
                                 &mut data,
@@ -851,7 +1253,13 @@ impl VideoEncoder {
             if let Some(at) = fresh.iter().position(|pic| pic.poc == plan.poc) {
                 self.dpb.push(fresh.swap_remove(at));
             }
+            if let Some(rate) = &mut self.rate {
+                rate.account(data.len(), false, complexity(&frame_for(plan).frame, false));
+            }
             self.queue_packet(data, frame_for(plan).frame.pts, kind);
+        }
+        if let Some(adapt) = &mut self.adapt {
+            adapt.record(trial_error, trial_bits, plans.len());
         }
         Ok(())
     }
@@ -892,17 +1300,47 @@ impl VideoEncoder {
             deltas,
             stride: *stride,
         });
+        if let Some(adapt) = &mut self.adapt {
+            adapt.restart();
+        }
+        let hardness = complexity(&placed.frame, true);
         let mut recon = self.spare.pop().unwrap_or_default();
+        let pool = &self.pool;
+        let mut encode = |shift: i8| {
+            stream.encode_picture(
+                frame,
+                None,
+                pool,
+                &mut recon,
+                plan.qp_offset.saturating_add(shift),
+                true,
+                qp_hint,
+            )
+        };
+        let pending = &self.pending;
+        let ahead = || pending.iter().map(|frame| complexity(frame, false));
+        let slice = match &mut self.rate {
+            None => encode(0)?,
+            Some(rate) if rate.knows_keyframes() => encode(rate.plan(Some(hardness), ahead()))?,
+            Some(rate) => {
+                // The stream's first picture: nothing says yet what a bit
+                // buys. Code it at a guess, and again if what that teaches
+                // asks for a clearly different quality.
+                let guess = rate.first_guess();
+                let trial = encode(guess)?;
+                rate.learn_key(trial.data.len(), hardness, guess);
+                let shift = rate.plan(Some(hardness), ahead());
+                if (i16::from(shift) - i16::from(guess)).abs() >= 2 {
+                    let slice = encode(shift)?;
+                    rate.learn_key(slice.data.len(), hardness, shift);
+                    slice
+                } else {
+                    rate.shift = guess;
+                    trial
+                }
+            }
+        };
         let mut data = self.headers.clone();
-        let slice = stream.encode_picture(
-            frame,
-            None,
-            &self.pool,
-            &mut recon,
-            plan.qp_offset,
-            true,
-            qp_hint,
-        )?;
         write_annex_b(&mut data, &slice);
         if self.cfg.picture_hash {
             write_annex_b(&mut data, &picture_hash_sei(&recon, frame.bit_depth));
@@ -916,6 +1354,9 @@ impl VideoEncoder {
                 .as_ref()
                 .map(|(lowres, _)| lowres.clone()),
         });
+        if let Some(rate) = &mut self.rate {
+            rate.account(data.len(), true, hardness);
+        }
         self.queue_packet(data, placed.frame.pts, FrameKind::Key);
         Ok(())
     }
@@ -927,6 +1368,7 @@ impl VideoEncoder {
     fn encode_inter(
         stream: &VideoStream,
         shortcuts: Shortcuts,
+        rate_shift: i8,
         pool: &crate::pool::ThreadPool,
         placed: &Placed,
         plan: &gop::FramePlan,
@@ -1064,6 +1506,10 @@ impl VideoEncoder {
                     distance(l0) as i32,
                     l1.map_or(distance(l0), distance) as i32,
                 ],
+                // Temporal vectors come from the list 0 picture unless that
+                // one is intra and has none to give.
+                col_from_l0: !(l0.recon.motion.is_empty()
+                    && l1.is_some_and(|pic| !pic.recon.motion.is_empty())),
             },
             intra_hint,
             shortcuts,
@@ -1075,7 +1521,7 @@ impl VideoEncoder {
             Some(&pic),
             pool,
             &mut recon,
-            plan.qp_offset,
+            plan.qp_offset.saturating_add(rate_shift),
             sao,
             qp_hint,
         )?;
@@ -1291,6 +1737,121 @@ mod tests {
             max_keyint,
             ..GopConfig::default()
         }
+    }
+
+    /// A stream whose pictures cost what the rate model assumes — bits in
+    /// proportion to complexity, halving every six QP — comes out at the
+    /// target, whatever the target is and although the control starts from
+    /// a guess; and once it has settled the QP hardly moves.
+    #[test]
+    fn rate_control_converges_on_a_stream_that_follows_its_model() {
+        for kbps in [200u32, 1000, 5000] {
+            let gop = GopConfig::default();
+            let mut rate = RateState::new(kbps, (30, 1), &gop, 1280 * 720, 38);
+            // Bytes of a picture of this complexity at QP offset `shift`.
+            let cost = |factor: f64, complexity: f64, shift: i8| {
+                (factor * complexity * 2f64.powf(-f64::from(shift) / 6.0) / 8.0) as usize
+            };
+            let inter = |n: usize| 40.0 + 15.0 * (n as f64 * 0.37).sin();
+            let (mut bytes, mut late) = (0usize, Vec::new());
+            let guess = rate.first_guess();
+            rate.learn_key(cost(900.0, 600.0, guess), 600.0, guess);
+            let shift = rate.plan(Some(600.0), (1..17).map(inter));
+            rate.learn_key(cost(900.0, 600.0, shift), 600.0, shift);
+            rate.account(cost(900.0, 600.0, shift), true, 600.0);
+            bytes += cost(900.0, 600.0, shift);
+            for n in 1..900 {
+                let shift = rate.plan(None, (n..n + 17).map(inter));
+                let picture = cost(250.0, inter(n), shift);
+                rate.account(picture, false, inter(n));
+                bytes += picture;
+                if n >= 600 {
+                    late.push(shift);
+                }
+            }
+            let achieved = bytes as f64 * 8.0 / 30.0 / 1000.0;
+            let target = f64::from(kbps);
+            assert!(
+                (achieved / target - 1.0).abs() < 0.05,
+                "{kbps} kbps asked, {achieved:.0} produced"
+            );
+            let (low, high) = (late.iter().min().unwrap(), late.iter().max().unwrap());
+            assert!(
+                high - low <= 1,
+                "QP offset still moves from {low} to {high}"
+            );
+        }
+    }
+
+    /// Asking for more bits gets more bits, and the stream still starts
+    /// with its keyframe.
+    #[test]
+    fn average_bitrate_scales_the_stream() {
+        let encode = |kbps: u32| {
+            let cfg = VideoConfig {
+                base: EncodeConfig::default().with_quality(50).with_threads(1),
+                rate_control: RateControl::AverageBitrate { kbps },
+                lookahead: 4,
+                ..VideoConfig::default()
+            };
+            let mut enc = VideoEncoder::new(W as u32, H as u32, cfg).unwrap();
+            let (mut bytes, mut kinds) = (0usize, Vec::new());
+            for n in 0..24u32 {
+                enc.send_frame(&frame(2, n), i64::from(n), false).unwrap();
+            }
+            enc.flush().unwrap();
+            while let Some(packet) = enc.receive_packet() {
+                bytes += packet.data.len();
+                kinds.push(packet.kind);
+            }
+            assert_eq!(kinds.len(), 24);
+            assert_eq!(kinds[0], FrameKind::Key);
+            bytes
+        };
+        let (low, high) = (encode(20), encode(200));
+        assert!(high > 2 * low, "{low} bytes at 20 kbps, {high} at 200 kbps");
+    }
+
+    /// The trial of B pictures against P pictures only: never started on
+    /// content the lookahead finds easy; otherwise each kind gets a stretch,
+    /// the cheaper at equal distortion is kept, and the other is tried
+    /// again later.
+    #[test]
+    fn b_pictures_are_dropped_only_where_they_measure_worse() {
+        // Easy content: B pictures throughout, whatever they cost.
+        let mut adapt = BAdapt::new(8);
+        adapt.note_two_apart(0.1);
+        for _ in 0..40 {
+            assert_eq!(adapt.mini_len(), 8);
+            adapt.record(8.0e6, 80_000.0, 8);
+        }
+        // Hard content where a P picture takes 6 kbit and a B stretch 10
+        // per frame at the same error: after one stretch of each, P only.
+        let mut adapt = BAdapt::new(8);
+        adapt.note_two_apart(0.6);
+        let mut code = |adapt: &mut BAdapt| {
+            let len = adapt.mini_len();
+            let bits = if len == 1 { 6_000.0 } else { 10_000.0 };
+            adapt.record(1.0e6 * len as f64, bits * len as f64, len);
+            len
+        };
+        assert_eq!(code(&mut adapt), 8);
+        let trial: Vec<usize> = (0..8).map(|_| code(&mut adapt)).collect();
+        assert_eq!(trial, [1; 8]);
+        // P pictures won: kept for the hold, then B pictures get one
+        // mini-GOP to prove themselves, lose again, and wait twice as long.
+        let mut kinds = Vec::new();
+        while kinds.len() < 400 {
+            let len = code(&mut adapt);
+            kinds.extend(std::iter::repeat_n(len, len));
+        }
+        let b_starts: Vec<usize> = (0..kinds.len())
+            .filter(|&n| kinds[n] == 8 && (n == 0 || kinds[n - 1] == 1))
+            .collect();
+        assert_eq!(b_starts, [48, 48 + 8 + 96, 48 + 8 + 96 + 8 + 192]);
+        // A keyframe starts over with B pictures.
+        adapt.restart();
+        assert_eq!(adapt.mini_len(), 8);
     }
 
     #[test]

@@ -607,8 +607,12 @@ pub(crate) fn build_sps_seq(
     // log2_diff_max_min_luma_transform_block_size = 3 → max TB = 32×32 (matches x265).
     bw.write_ue(3);
     // HEVC §7.3.2.2.1 orders the transform-hierarchy depths inter-before-intra.
-    // max_transform_hierarchy_depth_inter = 0 (matches x265).
-    bw.write_ue(0);
+    // max_transform_hierarchy_depth_inter: 0 for stills (matches x265). A
+    // video stream takes 1, which makes split_transform_flag explicit at the
+    // root of an inter CU's transform tree: with 0 a CU of two prediction
+    // units would have to split its transform, and one transform over both
+    // is what this encoder codes.
+    bw.write_ue(u32::from(tools.inter_transform_flag));
     // max_transform_hierarchy_depth_intra = 3 permits recursive 32→16→8→4
     // transform trees. Smaller CUs naturally stop at the 4×4 minimum TB size.
     bw.write_ue(3);
@@ -990,6 +994,7 @@ pub(crate) fn encode_intra_opts(
         lossy_rdpcm,
         chroma_qp_list: chroma_qp_list_enabled(yuv.chroma, lossless, scc, qp_val),
         weighted_pred: false,
+        inter_transform_flag: false,
         cabac_init_present: false,
     };
     // The one SPS `implicit_rdpcm_enabled_flag` serves both the lossless tool
@@ -1077,6 +1082,7 @@ fn init_context_set(
     ctx.transform_skip_context = tools.ts_context;
     ctx.transquant_bypass = tools.transquant_bypass;
     ctx.cross_component = tools.cross_component;
+    ctx.inter_transform_flag = tools.inter_transform_flag;
     ctx
 }
 
@@ -1248,6 +1254,9 @@ pub(crate) struct PictureTools {
     pub(crate) chroma_qp_list: bool,
     /// `weighted_pred_flag`: every P slice carries a `pred_weight_table()`.
     pub(crate) weighted_pred: bool,
+    /// `max_transform_hierarchy_depth_inter` is 1: an inter CU with a
+    /// residual codes `split_transform_flag` (always 0) for its transform.
+    pub(crate) inter_transform_flag: bool,
     /// `cabac_init_present_flag`, set for a stream with B pictures: their
     /// slices set `cabac_init_flag` and so share the P slices' context
     /// initialization (initType 1) instead of needing initType 2.
@@ -1998,6 +2007,7 @@ fn code_one_ctu(
                 break;
             }
         }
+        let skipped = skipped.filter(|_| !inter_ctx.search_despite_skip(lu_row0, lu_col0, 64));
         if let Some(idx) = skipped {
             // split_cu_flag = 0, cu_skip_flag = 1, merge_idx; the prediction
             // of that candidate is still in the scratch.
@@ -2031,7 +2041,10 @@ fn code_one_ctu(
                 lu_row0,
                 lu_col0,
                 64,
-                entry,
+                CuMotion {
+                    first: entry,
+                    second: None,
+                },
             );
             // A non-intra neighbor contributes INTRA_DC to the MPM list.
             const DC: u8 = 1;
@@ -2137,14 +2150,42 @@ pub(crate) struct ReconFrame {
     pub(crate) y: Vec<u16>,
     pub(crate) cb: Vec<u16>,
     pub(crate) cr: Vec<u16>,
+    /// Motion of a P or B picture per 16×16 luma block in raster order
+    /// ([`crate::motion::Motion`] entries); empty for an intra picture.
+    pub(crate) motion: Vec<crate::ibc::FieldEntry>,
+    /// Blocks per row of `motion`.
+    pub(crate) motion_stride: usize,
+    /// The picture's own [`RefPics::distance`].
+    pub(crate) distance: [i32; 2],
 }
 
 impl ReconFrame {
     /// Take the finished picture out of the workspace it was coded in.
-    fn capture(&mut self, ws: &mut crate::coder_scratch::CoderScratch) {
+    /// `distance` is the picture's own [`RefPics::distance`] if it is a P
+    /// or B picture of `width`×`height` coded luma samples: its motion is
+    /// then kept for temporal prediction, as the decoder keeps it — the
+    /// top-left 4×4 block's of every 16×16.
+    fn capture(
+        &mut self,
+        ws: &mut crate::coder_scratch::CoderScratch,
+        width: usize,
+        height: usize,
+        distance: Option<[i32; 2]>,
+    ) {
         std::mem::swap(&mut self.y, &mut ws.rec_y);
         std::mem::swap(&mut self.cb, &mut ws.rec_cb);
         std::mem::swap(&mut self.cr, &mut ws.rec_cr);
+        self.motion.clear();
+        self.motion_stride = width.div_ceil(16);
+        self.distance = distance.unwrap_or_default();
+        if distance.is_some() {
+            let stride = width / 4;
+            for by in 0..height.div_ceil(16) {
+                for bx in 0..self.motion_stride {
+                    self.motion.push(ws.bv_map[by * 4 * stride + bx * 4]);
+                }
+            }
+        }
     }
 }
 
@@ -2159,6 +2200,9 @@ pub(crate) struct RefPics<'a> {
     pub(crate) l1: Option<&'a ReconFrame>,
     /// POC of the current picture minus the POC of each list's picture.
     pub(crate) distance: [i32; 2],
+    /// `collocated_from_l0_flag`: which list's picture temporal motion
+    /// vector prediction reads.
+    pub(crate) col_from_l0: bool,
 }
 
 impl<'a> RefPics<'a> {
@@ -2176,6 +2220,22 @@ impl<'a> RefPics<'a> {
     /// Reference picture lists a prediction unit may use.
     fn lists(&self) -> usize {
         1 + usize::from(self.b_slice())
+    }
+
+    /// Temporal motion vector prediction's view of a picture of
+    /// `width`×`height` coded luma samples predicted from these.
+    fn temporal(&self, width: usize, height: usize) -> crate::motion::Temporal<'a> {
+        let col = self.list(usize::from(!self.col_from_l0));
+        crate::motion::Temporal {
+            field: &col.motion,
+            stride: col.motion_stride,
+            col_distance: col.distance,
+            distance: self.distance,
+            from_l0: self.col_from_l0,
+            no_backward: !self.b_slice() || self.distance.iter().all(|&d| d > 0),
+            width,
+            height,
+        }
     }
 }
 
@@ -2205,6 +2265,16 @@ pub(crate) struct InterPic<'a> {
     pub(crate) shortcuts: Shortcuts,
 }
 
+/// [`Shortcuts::skip_search_from`] of the default preset. Measured on ten
+/// clips at four qualities against never searching a residual-free CU:
+/// with B pictures (depth 3, adaptive) −3.5% bitrate at equal VMAF, −1.7%
+/// at equal PSNR, for 3% more time; P only −1.6% / −0.4% for about 10%.
+/// The gain is on camera footage (−3 to −11%); searching every such CU
+/// instead costs static and synthetic content 1–3% and up to 2.8× the
+/// time, and in B pictures alone 24 / 64 / 96 gave −2.3 / −2.3 / −1.9%.
+#[cfg_attr(not(feature = "video"), allow(dead_code))]
+const SKIP_SEARCH_FROM: u8 = 64;
+
 /// Trials the mode decision of an inter picture leaves out to save time.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "video"), allow(dead_code))]
@@ -2219,6 +2289,12 @@ pub(crate) struct Shortcuts {
     pub(crate) intra_candidates: usize,
     /// Sign-data hiding repairs parity by quantization error alone.
     pub(crate) plain_sign_hiding: bool,
+    /// [`IntraHint`] score from which a CU is searched although a merge
+    /// candidate predicts it without residual; `None` never does.
+    pub(crate) skip_search_from: Option<u8>,
+    /// CUs of 16×16 and more are also tried as two prediction units
+    /// (PART_2NxN and PART_Nx2N).
+    pub(crate) two_units: bool,
 }
 
 #[cfg(feature = "video")]
@@ -2237,6 +2313,8 @@ impl Shortcuts {
         search_share: 0.9,
         intra_candidates: 1,
         plain_sign_hiding: true,
+        skip_search_from: None,
+        two_units: false,
     };
 
     /// Every trial that has measured as worth its time.
@@ -2245,6 +2323,8 @@ impl Shortcuts {
         search_share: 0.0,
         intra_candidates: LUMA_EXACT_RD_CANDIDATES,
         plain_sign_hiding: false,
+        skip_search_from: Some(SKIP_SEARCH_FROM),
+        two_units: true,
     };
 }
 
@@ -2384,9 +2464,21 @@ fn mark_inter_edges(
     row: usize,
     col: usize,
     size: usize,
-    entry: crate::ibc::FieldEntry,
+    motion: CuMotion,
 ) {
     let (gy0, gx0, side) = (row / 4, col / 4, size / 4);
+    // The entry of the CU's own 4×4 block (gy, gx).
+    let own = |gy: usize, gx: usize| match motion.second {
+        Some((part, entry)) => {
+            let (r, c, ..) = part.unit(row, col, size, 1);
+            if gy * 4 >= r && gx * 4 >= c {
+                entry
+            } else {
+                motion.first
+            }
+        }
+        None => motion.first,
+    };
     for gy in gy0..gy0 + side {
         edge_v[gy * stride + gx0..gy * stride + gx0 + side].fill(0);
         edge_h[gy * stride + gx0..gy * stride + gx0 + side].fill(0);
@@ -2394,13 +2486,38 @@ fn mark_inter_edges(
     if col != 0 {
         for gy in gy0..gy0 + side {
             edge_v[gy * stride + gx0] =
-                crate::motion::boundary_strength(entry, bv_map[gy * stride + gx0 - 1]);
+                crate::motion::boundary_strength(own(gy, gx0), bv_map[gy * stride + gx0 - 1]);
         }
     }
     if row != 0 {
         for gx in gx0..gx0 + side {
             edge_h[gy0 * stride + gx] =
-                crate::motion::boundary_strength(entry, bv_map[(gy0 - 1) * stride + gx]);
+                crate::motion::boundary_strength(own(gy0, gx), bv_map[(gy0 - 1) * stride + gx]);
+        }
+    }
+    // The edge between two prediction units, where it lies on the 8×8
+    // deblocking grid. One transform spans both, so it is no transform
+    // edge: only the motion on its two sides gives it a strength, never the
+    // coefficients (the flag is bit 0 of an entry).
+    let apart = |a: crate::ibc::FieldEntry, b: crate::ibc::FieldEntry| {
+        crate::motion::boundary_strength(a & !1, b & !1)
+    };
+    if let Some((part, second)) = motion.second
+        && size >= 16
+    {
+        let strength = apart(second, motion.first);
+        let half = side / 2;
+        match part {
+            PartMode::Vertical => {
+                for gy in gy0..gy0 + side {
+                    edge_v[gy * stride + gx0 + half] = strength;
+                }
+            }
+            PartMode::Horizontal => {
+                edge_h[(gy0 + half) * stride + gx0..(gy0 + half) * stride + gx0 + side]
+                    .fill(strength);
+            }
+            PartMode::Whole => {}
         }
     }
 }
@@ -2448,6 +2565,18 @@ fn inter_ctx_at<'a>(
 }
 
 impl InterCtx<'_> {
+    /// Whether a CU whose merge candidate leaves no residual is searched
+    /// all the same: where the lookahead found a block under it that the
+    /// references predict poorly. No residual only says that the error is
+    /// below what the quantizer keeps, which at a P or B picture's QP is a
+    /// lot; a searched vector there buys real quality for a few bits.
+    fn search_despite_skip(&self, row: usize, col: usize, size: usize) -> bool {
+        self.shortcuts.skip_search_from.is_some_and(|score| {
+            self.intra_hint
+                .is_some_and(|hint| hint.any_at_least(row, col, size, score))
+        })
+    }
+
     /// The motion of the inter block covering luma sample (`x`, `y`), as seen
     /// from the CU at (`row`, `col`): `None` when that block is intra, outside
     /// the picture, or not yet decoded (§6.4.2).
@@ -2477,9 +2606,85 @@ impl InterCtx<'_> {
         col: usize,
         size: usize,
     ) -> [crate::motion::PuMotion; crate::motion::MAX_MERGE_CAND] {
-        crate::motion::merge_candidates(col, row, size, self.pics.b_slice(), &|x, y| {
-            self.neighbor(strides, row, col, x, y)
-        })
+        crate::motion::merge_candidates(
+            col,
+            row,
+            size,
+            self.pics.b_slice(),
+            &|x, y| self.neighbor(strides, row, col, x, y),
+            Some(&self.pics.temporal(strides.w, strides.h)),
+        )
+    }
+
+    /// The motion a prediction unit sees at luma sample (`x`, `y`): that of
+    /// the CU's first unit `first` (its row, column, width, height and
+    /// motion) inside it, a neighbor's as for the CU otherwise.
+    fn unit_neighbor(
+        &self,
+        strides: PlaneStrides,
+        row: usize,
+        col: usize,
+        first: Option<((usize, usize, usize, usize), crate::motion::PuMotion)>,
+        x: i32,
+        y: i32,
+    ) -> Option<crate::motion::PuMotion> {
+        if let Some(((r, c, w, h), pu)) = first
+            && x >= c as i32
+            && x < (c + w) as i32
+            && y >= r as i32
+            && y < (r + h) as i32
+        {
+            return Some(pu);
+        }
+        self.neighbor(strides, row, col, x, y)
+    }
+
+    /// Merge candidates of the prediction unit `unit` (row, column, width,
+    /// height) of the CU at (`row`, `col`); `first` and `no_merge` for the
+    /// CU's second unit.
+    fn merge_candidates_unit(
+        &self,
+        strides: PlaneStrides,
+        row: usize,
+        col: usize,
+        unit: (usize, usize, usize, usize),
+        first: Option<((usize, usize, usize, usize), crate::motion::PuMotion)>,
+        no_merge: Option<crate::motion::NoMerge>,
+    ) -> [crate::motion::PuMotion; crate::motion::MAX_MERGE_CAND] {
+        let (r, c, w, h) = unit;
+        crate::motion::merge_candidates_pu(
+            c,
+            r,
+            w,
+            h,
+            no_merge,
+            self.pics.b_slice(),
+            &|x, y| self.unit_neighbor(strides, row, col, first, x, y),
+            Some(&self.pics.temporal(strides.w, strides.h)),
+        )
+    }
+
+    /// AMVP predictors for list `list` of that prediction unit.
+    fn amvp_predictors_unit(
+        &self,
+        strides: PlaneStrides,
+        row: usize,
+        col: usize,
+        unit: (usize, usize, usize, usize),
+        first: Option<((usize, usize, usize, usize), crate::motion::PuMotion)>,
+        list: usize,
+    ) -> [crate::motion::Mv; 2] {
+        let (r, c, w, h) = unit;
+        crate::motion::amvp_predictors_pu(
+            c,
+            r,
+            w,
+            h,
+            list,
+            self.pics.distance,
+            &|x, y| self.unit_neighbor(strides, row, col, first, x, y),
+            Some(&self.pics.temporal(strides.w, strides.h)),
+        )
     }
 
     /// AMVP predictors for list `list` of the `size`×`size` CU at (`row`,
@@ -2492,9 +2697,15 @@ impl InterCtx<'_> {
         size: usize,
         list: usize,
     ) -> [crate::motion::Mv; 2] {
-        crate::motion::amvp_predictors(col, row, size, list, self.pics.distance, &|x, y| {
-            self.neighbor(strides, row, col, x, y)
-        })
+        crate::motion::amvp_predictors(
+            col,
+            row,
+            size,
+            list,
+            self.pics.distance,
+            &|x, y| self.neighbor(strides, row, col, x, y),
+            Some(&self.pics.temporal(strides.w, strides.h)),
+        )
     }
 }
 
@@ -2577,6 +2788,85 @@ fn predict_inter_planes(
     scratch: &mut CompressionContext,
     chroma: bool,
 ) {
+    predict_inter_rect(
+        pics, row, col, size, size, pu, strides, bit_depth, scratch, chroma,
+    );
+}
+
+/// The prediction of a CU of one or two prediction units, assembled in
+/// `scratch.inter_pred_*` as [`predict_inter`] leaves that of one.
+#[allow(clippy::too_many_arguments)]
+fn predict_inter_units(
+    pics: RefPics<'_>,
+    row: usize,
+    col: usize,
+    size: usize,
+    part: PartMode,
+    units: [crate::motion::PuMotion; 2],
+    strides: PlaneStrides,
+    bit_depth: u8,
+    scratch: &mut CompressionContext,
+) {
+    if part == PartMode::Whole {
+        predict_inter(pics, row, col, size, units[0], strides, bit_depth, scratch);
+        return;
+    }
+    let mono = pics.l0.cb.is_empty();
+    let (cw, ch) = (size / strides.sub_w, size / strides.sub_h);
+    scratch.unit_pred_y.resize(size * size, 0);
+    if !mono {
+        scratch.unit_pred_cb.resize(cw * ch, 0);
+        scratch.unit_pred_cr.resize(cw * ch, 0);
+    }
+    for (index, &pu) in units.iter().enumerate() {
+        let (r, c, w, h) = part.unit(row, col, size, index);
+        predict_inter_rect(pics, r, c, w, h, pu, strides, bit_depth, scratch, true);
+        for (line, from) in scratch.inter_pred_y[..w * h].chunks_exact(w).enumerate() {
+            let at = (r - row + line) * size + (c - col);
+            scratch.unit_pred_y[at..at + w].copy_from_slice(from);
+        }
+        if mono {
+            continue;
+        }
+        let (uw, uh) = (w / strides.sub_w, h / strides.sub_h);
+        let (ur, uc) = ((r - row) / strides.sub_h, (c - col) / strides.sub_w);
+        for (line, from) in scratch.inter_pred_cb[..uw * uh]
+            .chunks_exact(uw)
+            .enumerate()
+        {
+            let at = (ur + line) * cw + uc;
+            scratch.unit_pred_cb[at..at + uw].copy_from_slice(from);
+        }
+        for (line, from) in scratch.inter_pred_cr[..uw * uh]
+            .chunks_exact(uw)
+            .enumerate()
+        {
+            let at = (ur + line) * cw + uc;
+            scratch.unit_pred_cr[at..at + uw].copy_from_slice(from);
+        }
+    }
+    std::mem::swap(&mut scratch.unit_pred_y, &mut scratch.inter_pred_y);
+    if !mono {
+        std::mem::swap(&mut scratch.unit_pred_cb, &mut scratch.inter_pred_cb);
+        std::mem::swap(&mut scratch.unit_pred_cr, &mut scratch.inter_pred_cr);
+    }
+}
+
+/// [`predict_inter`] for a `w`×`h` block, or with `chroma` off its luma part
+/// alone; the prediction is left in rows of `w` (chroma: of its own width).
+#[allow(clippy::too_many_arguments)]
+fn predict_inter_rect(
+    pics: RefPics<'_>,
+    row: usize,
+    col: usize,
+    w: usize,
+    h: usize,
+    pu: crate::motion::PuMotion,
+    strides: PlaneStrides,
+    bit_depth: u8,
+    scratch: &mut CompressionContext,
+    chroma: bool,
+) {
     use crate::motion::{RefPlane, Rounding, Weight};
     // Explicit weights belong to list 0 of a P picture.
     let (luma_weight, chroma_weight) = scratch
@@ -2586,9 +2876,9 @@ fn predict_inter_planes(
             (w.luma(bit_depth), w.chroma(bit_depth))
         });
     let bi = pu.is_bi();
-    let (cw, ch) = (size / strides.sub_w, size / strides.sub_h);
+    let (cw, ch) = (w / strides.sub_w, h / strides.sub_h);
     let mono = !chroma || pics.l0.cb.is_empty();
-    let luma = size * size;
+    let luma = w * h;
     let chroma = if mono { 0 } else { cw * ch };
     scratch.inter_pred_y.resize(luma, 0);
     if !mono {
@@ -2624,7 +2914,7 @@ fn predict_inter_planes(
                 Rounding::Samples(chroma_weight),
             )
         };
-        crate::motion::predict_luma(
+        crate::motion::predict_luma_rect(
             RefPlane {
                 data: &reference.y,
                 width: strides.w,
@@ -2633,7 +2923,8 @@ fn predict_inter_planes(
             col,
             row,
             mv,
-            size,
+            w,
+            h,
             bit_depth,
             luma_rounding,
             luma_out,
@@ -2948,9 +3239,107 @@ enum InterKind {
     Amvp,
 }
 
+/// How an inter CU divides into prediction units (`part_mode`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PartMode {
+    /// PART_2Nx2N: one unit.
+    Whole,
+    /// PART_2NxN: an upper and a lower half.
+    Horizontal,
+    /// PART_Nx2N: a left and a right half.
+    Vertical,
+}
+
+impl PartMode {
+    /// Luma position (row, column) and size (width, height) of prediction
+    /// unit `index` of the `size`×`size` CU at (`row`, `col`).
+    fn unit(
+        self,
+        row: usize,
+        col: usize,
+        size: usize,
+        index: usize,
+    ) -> (usize, usize, usize, usize) {
+        let half = size / 2;
+        match self {
+            PartMode::Whole => (row, col, size, size),
+            PartMode::Horizontal => (row + index * half, col, size, half),
+            PartMode::Vertical => (row, col + index * half, half, size),
+        }
+    }
+
+    /// The neighbor the second unit may not merge with.
+    fn no_merge(self) -> Option<crate::motion::NoMerge> {
+        match self {
+            PartMode::Whole => None,
+            PartMode::Horizontal => Some(crate::motion::NoMerge::Above),
+            PartMode::Vertical => Some(crate::motion::NoMerge::Left),
+        }
+    }
+}
+
+/// The second prediction unit of a CU that has two.
+#[derive(Clone, Copy)]
+struct PuPart {
+    /// `merge_flag`.
+    merge: bool,
+    pu: crate::motion::PuMotion,
+    idx: u8,
+    mvp: [u8; 2],
+    mvd: [(i32, i32); 2],
+}
+
+impl PuPart {
+    const NONE: PuPart = PuPart {
+        merge: true,
+        pu: crate::motion::PuMotion {
+            pred: [true, false],
+            mv: [(0, 0); 2],
+        },
+        idx: 0,
+        mvp: [0; 2],
+        mvd: [(0, 0); 2],
+    };
+}
+
+/// The motion field entries of a coded inter CU.
+#[derive(Clone, Copy)]
+struct CuMotion {
+    /// The whole CU's, or its first prediction unit's.
+    first: crate::ibc::FieldEntry,
+    /// The second unit's, with how the CU divides.
+    second: Option<(PartMode, crate::ibc::FieldEntry)>,
+}
+
+impl CuMotion {
+    /// Write the entries over the `size`×`size` CU at (`row`, `col`).
+    fn write(
+        &self,
+        bv_map: &mut [crate::ibc::FieldEntry],
+        stride: usize,
+        row: usize,
+        col: usize,
+        size: usize,
+    ) {
+        for br in 0..size / 4 {
+            let base = (row / 4 + br) * stride + col / 4;
+            bv_map[base..base + size / 4].fill(self.first);
+        }
+        if let Some((part, entry)) = self.second {
+            let (r, c, w, h) = part.unit(row, col, size, 1);
+            for br in 0..h / 4 {
+                let base = (r / 4 + br) * stride + c / 4;
+                bv_map[base..base + w / 4].fill(entry);
+            }
+        }
+    }
+}
+
 /// A decided inter CU.
 #[derive(Clone, Copy)]
 struct InterChoice {
+    /// How the CU, or with two prediction units the first of them, is
+    /// signalled; never [`InterKind::Skip`] with two.
     kind: InterKind,
     pu: crate::motion::PuMotion,
     /// `merge_idx` ([`InterKind::Skip`] and [`InterKind::Merge`]).
@@ -2959,6 +3348,9 @@ struct InterChoice {
     mvp: [u8; 2],
     /// Vector difference against that predictor.
     mvd: [(i32, i32); 2],
+    part: PartMode,
+    /// The second prediction unit, unless `part` is [`PartMode::Whole`].
+    second: PuPart,
 }
 
 impl InterChoice {
@@ -2969,7 +3361,24 @@ impl InterChoice {
             idx,
             mvp: [0; 2],
             mvd: [(0, 0); 2],
+            part: PartMode::Whole,
+            second: PuPart::NONE,
         }
+    }
+
+    /// The prediction units in coding order.
+    fn units(&self) -> ([PuPart; 2], usize) {
+        let first = PuPart {
+            merge: self.kind != InterKind::Amvp,
+            pu: self.pu,
+            idx: self.idx,
+            mvp: self.mvp,
+            mvd: self.mvd,
+        };
+        (
+            [first, self.second],
+            if self.part == PartMode::Whole { 1 } else { 2 },
+        )
     }
 }
 
@@ -3014,38 +3423,63 @@ fn write_inter_syntax<W: CabacWriter>(
     }
     enc.encode_bin(0, ctx.skip_ctx()); // cu_skip_flag
     enc.encode_bin(0, &mut ctx.pred_mode_flag); // MODE_INTER
-    enc.encode_bin(1, &mut ctx.part_mode[0]); // PART_2Nx2N
-    if choice.kind == InterKind::Merge {
-        debug_assert!(any, "a merge CU without residual is a skipped CU");
-        enc.encode_bin(1, &mut ctx.merge_flag);
-        encode_merge_idx(enc, ctx, choice.idx);
-    } else {
+    // part_mode without asymmetric partitions: 1, 01 or 00.
+    match choice.part {
+        PartMode::Whole => enc.encode_bin(1, &mut ctx.part_mode[0]),
+        PartMode::Horizontal => {
+            enc.encode_bin(0, &mut ctx.part_mode[0]);
+            enc.encode_bin(1, &mut ctx.part_mode[1]);
+        }
+        PartMode::Vertical => {
+            enc.encode_bin(0, &mut ctx.part_mode[0]);
+            enc.encode_bin(0, &mut ctx.part_mode[1]);
+        }
+    }
+    let depth = 6 - tbs[0].n.trailing_zeros() as usize;
+    let (units, count) = choice.units();
+    for unit in &units[..count] {
+        if unit.merge {
+            enc.encode_bin(1, &mut ctx.merge_flag);
+            encode_merge_idx(enc, ctx, unit.idx);
+            continue;
+        }
         enc.encode_bin(0, &mut ctx.merge_flag);
         if b_slice {
             // inter_pred_idc (§9.3.3.7) of a prediction unit larger than
             // 8×4: PRED_BI or not, with the CU's quadtree depth as context,
             // then which list.
-            let depth = 6 - tbs[0].n.trailing_zeros() as usize;
-            let bi = choice.pu.is_bi();
+            let bi = unit.pu.is_bi();
             enc.encode_bin(u8::from(bi), &mut ctx.inter_pred_idc[depth]);
             if !bi {
-                enc.encode_bin(u8::from(choice.pu.pred[1]), &mut ctx.inter_pred_idc[4]);
+                enc.encode_bin(u8::from(unit.pu.pred[1]), &mut ctx.inter_pred_idc[4]);
             }
         }
         // One active reference per list: no ref_idx_lX. mvd_l1_zero_flag is
         // 0, so list 1 of a bi-predicted unit codes its difference too.
         for list in 0..2 {
-            if choice.pu.pred[list] {
-                encode_mvd(enc, ctx, choice.mvd[list]);
-                enc.encode_bin(choice.mvp[list], &mut ctx.mvp_flag);
+            if unit.pu.pred[list] {
+                encode_mvd(enc, ctx, unit.mvd[list]);
+                enc.encode_bin(unit.mvp[list], &mut ctx.mvp_flag);
             }
         }
+    }
+    // rqt_root_cbf: absent, and 1, only for a single merged unit.
+    if choice.part == PartMode::Whole && choice.kind == InterKind::Merge {
+        debug_assert!(any, "a merge CU without residual is a skipped CU");
+    } else {
         enc.encode_bin(u8::from(any), &mut ctx.rqt_root_cbf);
         if !any {
             return;
         }
     }
-    // transform_tree() at depth 0: cbf_cb (both halves in 4:2:2), then cbf_cr.
+    // transform_tree() at depth 0: split_transform_flag where the stream
+    // makes it explicit, cbf_cb (both halves in 4:2:2), then cbf_cr.
+    if ctx.inter_transform_flag {
+        enc.encode_bin(
+            0,
+            &mut ctx.split_transform_flag[split_transform_context(tbs[0].n)],
+        );
+    }
     let mut cbf_chroma = false;
     for (i, _) in tbs.iter().enumerate().skip(1) {
         encode_cbf_chroma(enc, ctx, nz[i], 0);
@@ -3108,18 +3542,27 @@ fn revalidate_inter(
     inter: &InterCtx<'_>,
 ) -> Option<InterChoice> {
     let (row, col) = (geo.lu_row, geo.lu_col);
-    if choice.kind == InterKind::Amvp {
-        for list in 0..2 {
-            if choice.pu.pred[list] {
-                let mvp = inter.amvp_predictors(strides, row, col, size, list);
-                (choice.mvp[list], choice.mvd[list]) =
-                    crate::motion::amvp_coding(choice.pu.mv[list], &mvp);
+    let (mut units, count) = choice.units();
+    let mut first = None;
+    for (index, unit) in units[..count].iter_mut().enumerate() {
+        let rect = choice.part.unit(row, col, size, index);
+        let no_merge = choice.part.no_merge().filter(|_| index == 1);
+        if unit.merge {
+            let merge = inter.merge_candidates_unit(strides, row, col, rect, first, no_merge);
+            unit.idx = merge.iter().position(|&pu| pu == unit.pu)? as u8;
+        } else {
+            for list in 0..2 {
+                if unit.pu.pred[list] {
+                    let mvp = inter.amvp_predictors_unit(strides, row, col, rect, first, list);
+                    (unit.mvp[list], unit.mvd[list]) =
+                        crate::motion::amvp_coding(unit.pu.mv[list], &mvp);
+                }
             }
         }
-        return Some(choice);
+        first = Some((rect, unit.pu));
     }
-    let merge = inter.merge_candidates(strides, row, col, size);
-    choice.idx = merge.iter().position(|&pu| pu == choice.pu)? as u8;
+    (choice.idx, choice.mvp, choice.mvd) = (units[0].idx, units[0].mvp, units[0].mvd);
+    choice.second = units[1];
     Some(choice)
 }
 
@@ -3195,6 +3638,302 @@ fn decide_inter(
     aq: &AqCtuState,
     scratch: &mut CompressionContext,
 ) -> InterTrial {
+    let mut best = decide_inter_whole(ctx, yuv, src, rec, geo, par, strides, inter, aq, scratch);
+    // Two prediction units, where one did not do: a CU that keeps a
+    // residual may hold two motions.
+    if !inter.shortcuts.two_units
+        || par.lu < 16
+        || best.residual_free
+        || best.choice.kind == InterKind::Skip
+    {
+        return best;
+    }
+    let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
+    let search_lambda = par.lambda.sqrt();
+    // What the single unit costs by the search's own measure, which is what
+    // two units are first held against.
+    scratch.inter_src.resize(size * size, 0);
+    extract_block_dyn_into(
+        src.y,
+        src.src_yw,
+        geo.src_yh,
+        row,
+        col,
+        size,
+        &mut scratch.inter_src,
+    );
+    predict_inter_planes(
+        inter.pics,
+        row,
+        col,
+        size,
+        best.choice.pu,
+        strides,
+        par.bit_depth.bits(),
+        scratch,
+        false,
+    );
+    let whole_bits = if best.choice.kind == InterKind::Amvp {
+        2.0 + best
+            .choice
+            .mvd
+            .iter()
+            .zip(best.choice.pu.pred)
+            .filter(|&(_, used)| used)
+            .map(|(mvd, _)| mvd_cost(*mvd))
+            .sum::<f32>()
+    } else {
+        1.0 + f32::from(best.choice.idx)
+    };
+    let whole_cost = crate::motion::block_sad(&scratch.inter_src, &scratch.inter_pred_y, size)
+        as f32
+        + search_lambda * whole_bits;
+    for part in [PartMode::Horizontal, PartMode::Vertical] {
+        if let Some(trial) = decide_inter_units(
+            ctx,
+            yuv,
+            src,
+            rec,
+            geo,
+            par,
+            strides,
+            inter,
+            aq,
+            scratch,
+            part,
+            whole_cost,
+            best.choice.pu,
+        ) && trial.cost < best.cost
+        {
+            best = trial;
+        }
+    }
+    best
+}
+
+/// Bits of a motion vector difference, roughly: what the search charges.
+fn mvd_cost(mvd: (i32, i32)) -> f32 {
+    let component = |v: i32| 1.0 + 2.0 * ((v.unsigned_abs() + 1) as f32).log2().floor();
+    component(mvd.0) + component(mvd.1)
+}
+
+/// Two prediction units by `part` for the CU at `geo`: each takes the merge
+/// candidate or the searched vector that predicts its luma best for the
+/// bits, and if the two together beat `whole_cost` (the single unit's cost
+/// by the same measure) the CU is priced in full. `seed` is the single
+/// unit's motion, a place for the searches to start.
+#[allow(clippy::too_many_arguments)]
+fn decide_inter_units(
+    ctx: &ContextSet,
+    yuv: &Yuv,
+    src: &CuSrcPlanes<'_>,
+    rec: &mut CuRecPlanes<'_>,
+    geo: &CuGeometry,
+    par: &CuParams,
+    strides: PlaneStrides,
+    inter: &InterCtx<'_>,
+    aq: &AqCtuState,
+    scratch: &mut CompressionContext,
+    part: PartMode,
+    whole_cost: f32,
+    seed: crate::motion::PuMotion,
+) -> Option<InterTrial> {
+    use crate::motion::PuMotion;
+    let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
+    let bit_depth = par.bit_depth.bits();
+    let pics = inter.pics;
+    let b_slice = pics.b_slice();
+    let search_lambda = par.lambda.sqrt();
+    let weight = scratch
+        .pred_weights
+        .filter(|_| !b_slice)
+        .map_or(crate::motion::Weight::UNIT, |w| w.luma(bit_depth));
+    let mut units = [PuPart::NONE; 2];
+    let mut first = None;
+    let mut total = 0.0;
+    let mut unit_src = std::mem::take(&mut scratch.unit_src);
+    for (index, slot) in units.iter_mut().enumerate() {
+        let rect = part.unit(row, col, size, index);
+        let (r, c, w, h) = rect;
+        unit_src.clear();
+        for line in 0..h {
+            let at = (r - row + line) * size + (c - col);
+            unit_src.extend_from_slice(&scratch.inter_src[at..at + w]);
+        }
+        let no_merge = part.no_merge().filter(|_| index == 1);
+        // The best merge candidate.
+        let merge = inter.merge_candidates_unit(strides, row, col, rect, first, no_merge);
+        let mut best = (f32::INFINITY, *slot);
+        for idx in 0..merge.len() {
+            if merge[..idx].contains(&merge[idx]) {
+                continue;
+            }
+            predict_inter_rect(
+                pics, r, c, w, h, merge[idx], strides, bit_depth, scratch, false,
+            );
+            let cost = crate::motion::rect_sad(&unit_src, &scratch.inter_pred_y, w, h) as f32
+                + search_lambda * (1.0 + idx as f32);
+            if cost < best.0 {
+                best = (
+                    cost,
+                    PuPart {
+                        merge: true,
+                        pu: merge[idx],
+                        idx: idx as u8,
+                        mvp: [0; 2],
+                        mvd: [(0, 0); 2],
+                    },
+                );
+            }
+        }
+        // Searched vectors, one per list, and in a B slice both together.
+        scratch.inter_pred_y.resize(size * size, 0);
+        let mut mvp = [[(0i16, 0i16); 2]; 2];
+        let mut found = [((0i16, 0i16), f32::INFINITY); 2];
+        for list in 0..pics.lists() {
+            mvp[list] = inter.amvp_predictors_unit(strides, row, col, rect, first, list);
+            let from = |pu: PuMotion| if pu.pred[list] { pu.mv[list] } else { (0, 0) };
+            let hint = inter.motion_hint[list].and_then(|hint| hint.at(r + h / 2, c + w / 2, 0));
+            let starts = [
+                mvp[list][0],
+                mvp[list][1],
+                from(merge[0]),
+                from(merge[1]),
+                from(merge[2]),
+                from(seed),
+                hint.unwrap_or_default(),
+            ];
+            let starts = &starts[..6 + usize::from(hint.is_some())];
+            found[list] = crate::motion::search_rect(
+                crate::motion::RefPlane {
+                    data: &pics.list(list).y,
+                    width: strides.w,
+                    height: strides.h,
+                },
+                &unit_src,
+                c,
+                r,
+                w,
+                h,
+                bit_depth,
+                weight,
+                starts,
+                &mvp[list],
+                search_lambda,
+                &mut scratch.inter_pred_y,
+                &mut scratch.interp,
+            );
+        }
+        let mut pu = PuMotion::uni(0, found[0].0);
+        let mut search_cost = found[0].1;
+        if b_slice {
+            let single = usize::from(found[1].1 < found[0].1);
+            let bi = PuMotion::bi(found[0].0, found[1].0);
+            predict_inter_rect(pics, r, c, w, h, bi, strides, bit_depth, scratch, false);
+            let bi_sad = crate::motion::rect_sad(&unit_src, &scratch.inter_pred_y, w, h);
+            let bi_bits = crate::motion::mvd_bits(found[0].0, &mvp[0])
+                + crate::motion::mvd_bits(found[1].0, &mvp[1]);
+            let bi_cost = bi_sad as f32 + search_lambda * bi_bits as f32;
+            (pu, search_cost) = if bi_cost < found[single].1 + search_lambda {
+                (bi, bi_cost)
+            } else {
+                (
+                    PuMotion::uni(single, found[single].0),
+                    found[single].1 + search_lambda,
+                )
+            };
+        }
+        // merge_flag and mvp flags on top of the vector difference.
+        search_cost += 2.0 * search_lambda;
+        if search_cost < best.0 && !merge.contains(&pu) {
+            let mut unit = PuPart {
+                merge: false,
+                pu,
+                idx: 0,
+                mvp: [0; 2],
+                mvd: [(0, 0); 2],
+            };
+            for list in 0..2 {
+                if pu.pred[list] {
+                    (unit.mvp[list], unit.mvd[list]) =
+                        crate::motion::amvp_coding(pu.mv[list], &mvp[list]);
+                }
+            }
+            best = (search_cost, unit);
+        }
+        *slot = best.1;
+        total += best.0;
+        first = Some((rect, best.1.pu));
+    }
+    scratch.unit_src = unit_src;
+    // The same motion twice is the single unit over again; and two units
+    // must first predict better than one for what they cost to say.
+    if units[0].pu == units[1].pu || total >= TWO_UNITS_FROM * whole_cost {
+        return None;
+    }
+    let choice = InterChoice {
+        kind: if units[0].merge {
+            InterKind::Merge
+        } else {
+            InterKind::Amvp
+        },
+        pu: units[0].pu,
+        idx: units[0].idx,
+        mvp: units[0].mvp,
+        mvd: units[0].mvd,
+        part,
+        second: units[1],
+    };
+    let (tbs, count) = inter_tbs(geo, par, strides);
+    let tbs = &tbs[..count];
+    predict_inter_units(
+        pics,
+        row,
+        col,
+        size,
+        part,
+        [units[0].pu, units[1].pu],
+        strides,
+        bit_depth,
+        scratch,
+    );
+    let any = inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false);
+    if any {
+        store_inter_recon(rec, geo, tbs, scratch);
+    } else {
+        store_inter_prediction(rec, geo, size, strides, scratch);
+    }
+    let cost = region_sse_plain(yuv, rec.y, rec.cb, rec.cr, strides, row, col, size)
+        + par.lambda * inter_bits(ctx, aq, &choice, b_slice, tbs, scratch, any);
+    Some(InterTrial {
+        choice,
+        cost,
+        residual_free: false,
+    })
+}
+
+/// Two prediction units are priced in full when their search cost is below
+/// this share of the single unit's. Ten clips with B pictures, against no
+/// two-unit CUs: 1.0 / 0.95 / 0.9 / 0.8 gave −0.7 / −0.5 / −0.7 / −0.3%
+/// bitrate at equal VMAF and −0.9 / −0.8 / −0.5 / −0.3% at equal PSNR. The
+/// searches are the cost (5–13% of single-thread time), not this pricing:
+/// 0.9 saves only another 1–3%.
+const TWO_UNITS_FROM: f32 = 1.0;
+
+/// [`decide_inter`] with the CU as a single prediction unit.
+#[allow(clippy::too_many_arguments)]
+fn decide_inter_whole(
+    ctx: &ContextSet,
+    yuv: &Yuv,
+    src: &CuSrcPlanes<'_>,
+    rec: &mut CuRecPlanes<'_>,
+    geo: &CuGeometry,
+    par: &CuParams,
+    strides: PlaneStrides,
+    inter: &InterCtx<'_>,
+    aq: &AqCtuState,
+    scratch: &mut CompressionContext,
+) -> InterTrial {
     use crate::motion::PuMotion;
     let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
     let bit_depth = par.bit_depth.bits();
@@ -3233,19 +3972,21 @@ fn decide_inter(
 
     // The same candidate with a residual.
     predict_inter(pics, row, col, size, merge_pu, strides, bit_depth, scratch);
-    if !inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false) {
+    if inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false) {
+        store_inter_recon(rec, geo, tbs, scratch);
+        let choice = InterChoice {
+            kind: InterKind::Merge,
+            ..best.choice
+        };
+        let cost =
+            sse(rec) + par.lambda * inter_bits(ctx, aq, &choice, b_slice, tbs, scratch, true);
+        if cost < best.cost {
+            best.choice = choice;
+            best.cost = cost;
+        }
+    } else if !inter.search_despite_skip(row, col, size) {
         best.residual_free = true;
         return best;
-    }
-    store_inter_recon(rec, geo, tbs, scratch);
-    let choice = InterChoice {
-        kind: InterKind::Merge,
-        ..best.choice
-    };
-    let cost = sse(rec) + par.lambda * inter_bits(ctx, aq, &choice, b_slice, tbs, scratch, true);
-    if cost < best.cost {
-        best.choice = choice;
-        best.cost = cost;
     }
 
     // Searched vectors, one per list.
@@ -3340,6 +4081,8 @@ fn decide_inter(
         idx: 0,
         mvp: [0; 2],
         mvd: [(0, 0); 2],
+        part: PartMode::Whole,
+        second: PuPart::NONE,
     };
     for list in 0..2 {
         if pu.pred[list] {
@@ -3377,16 +4120,17 @@ fn commit_inter<W: CabacWriter>(
     aq: &mut AqCtuState,
     scratch: &mut CompressionContext,
     mut choice: InterChoice,
-) -> crate::ibc::FieldEntry {
+) -> CuMotion {
     let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
     let (tbs, count) = inter_tbs(geo, par, strides);
     let tbs = &tbs[..count];
-    predict_inter(
+    predict_inter_units(
         pics,
         row,
         col,
         size,
-        choice.pu,
+        choice.part,
+        [choice.pu, choice.second.pu],
         strides,
         par.bit_depth.bits(),
         scratch,
@@ -3397,7 +4141,7 @@ fn commit_inter<W: CabacWriter>(
         store_inter_recon(rec, geo, tbs, scratch);
     } else {
         store_inter_prediction(rec, geo, size, strides, scratch);
-        if choice.kind == InterKind::Merge {
+        if choice.kind == InterKind::Merge && choice.part == PartMode::Whole {
             // The trial found coefficients from these very contexts, so this
             // cannot happen; a skip on the same candidate is the same CU.
             choice.kind = InterKind::Skip;
@@ -3414,12 +4158,19 @@ fn commit_inter<W: CabacWriter>(
         &scratch.inter_zz,
         any,
     );
-    crate::motion::Motion {
-        pu: choice.pu,
-        skip: choice.kind == InterKind::Skip,
-        luma_cbf: any && scratch.inter_nz[0],
+    let luma_cbf = any && scratch.inter_nz[0];
+    let entry = |pu: crate::motion::PuMotion| {
+        crate::motion::Motion {
+            pu,
+            skip: choice.kind == InterKind::Skip,
+            luma_cbf,
+        }
+        .pack()
+    };
+    CuMotion {
+        first: entry(choice.pu),
+        second: (choice.part != PartMode::Whole).then(|| (choice.part, entry(choice.second.pu))),
     }
-    .pack()
 }
 
 /// Stream-wide choices of a video encode. The parameter sets carry them, so
@@ -3470,6 +4221,7 @@ impl VideoStream {
             // The inter CU coder does not write cu_chroma_qp_offset.
             chroma_qp_list: false,
             weighted_pred: true,
+            inter_transform_flag: true,
             cabac_init_present: b_pictures,
         };
         VideoStream {
@@ -4088,7 +4840,12 @@ fn encode_region_substreams(
             *kept = false;
         }
         if let Some(recon) = recon_out {
-            recon.capture(&mut ws);
+            recon.capture(
+                &mut ws,
+                coded_dim(width) as usize,
+                coded_dim(height) as usize,
+                inter.map(|inter| inter.pics.distance),
+            );
         }
         return output;
     }
@@ -4241,7 +4998,12 @@ fn encode_region_substreams(
         );
         analysis.traces = Vec::new();
         if let Some(recon) = recon_out {
-            recon.capture(&mut ws);
+            recon.capture(
+                &mut ws,
+                coded_dim(width) as usize,
+                coded_dim(height) as usize,
+                inter.map(|inter| inter.pics.distance),
+            );
         }
         return analysis;
     }
@@ -4352,7 +5114,12 @@ fn encode_region_substreams(
         output.cr = ws.rec_cr.clone();
     }
     if let Some(recon) = recon_out {
-        recon.capture(&mut ws);
+        recon.capture(
+            &mut ws,
+            coded_dim(width) as usize,
+            coded_dim(height) as usize,
+            inter.map(|inter| inter.pics.distance),
+        );
     }
     output
 }
@@ -4731,7 +5498,7 @@ fn build_idr_slice(
             prev = poc;
         }
         // Present because the SPS sets sps_temporal_mvp_enabled_flag.
-        hdr.write_bit(false); // slice_temporal_mvp_enabled_flag
+        hdr.write_bit(true); // slice_temporal_mvp_enabled_flag
     }
     // slice_sao_luma_flag / slice_sao_chroma_flag — present because the SPS enables
     // SAO. slice_sao_chroma_flag is only present when ChromaArrayType != 0 (HEVC
@@ -4759,6 +5526,11 @@ fn build_idr_slice(
         if tools.cabac_init_present {
             // A B slice with the flag set takes initType 1, the P slices'.
             hdr.write_bit(b_slice); // cabac_init_flag
+        }
+        // The collocated picture of a video slice; collocated_ref_idx is
+        // absent with one picture per list.
+        if b_slice && let Some(pic) = inter {
+            hdr.write_bit(pic.pics.col_from_l0); // collocated_from_l0_flag
         }
         // weighted_bipred_flag is 0: B slices carry no weight table.
         if tools.weighted_pred && !b_slice {
@@ -6109,6 +6881,12 @@ pub(crate) struct CompressionContext {
     inter_nz: [bool; INTER_TBS],
     /// [`predict_inter`]'s prediction of the current block.
     inter_pred_y: Vec<u16>,
+    /// A CU's prediction while it is assembled from two prediction units,
+    /// and the source of one unit.
+    unit_pred_y: Vec<u16>,
+    unit_pred_cb: Vec<u16>,
+    unit_pred_cr: Vec<u16>,
+    unit_src: Vec<u16>,
     inter_pred_cb: Vec<u16>,
     inter_pred_cr: Vec<u16>,
     /// Source luma block for the motion search.
@@ -6118,7 +6896,7 @@ pub(crate) struct CompressionContext {
     /// then Cb, then Cr.
     inter_mid: [Vec<u16>; 2],
     /// Motion field entry of the last coded CU when it was an inter CU.
-    last_cu_motion: Option<crate::ibc::FieldEntry>,
+    last_cu_motion: Option<CuMotion>,
     decisions: DecisionCache,
     /// Weighted prediction of the picture being coded.
     pred_weights: Option<PredWeights>,
@@ -6196,6 +6974,10 @@ impl CompressionContext {
             inter_rec: Vec::new(),
             inter_nz: [false; INTER_TBS],
             inter_pred_y: Vec::new(),
+            unit_pred_y: Vec::new(),
+            unit_pred_cb: Vec::new(),
+            unit_pred_cr: Vec::new(),
+            unit_src: Vec::new(),
             inter_pred_cb: Vec::new(),
             inter_pred_cr: Vec::new(),
             inter_src: Vec::new(),
@@ -6334,7 +7116,7 @@ impl CuTreeState<'_> {
     fn last_trial_skipped(&self) -> bool {
         self.scratch
             .last_cu_motion
-            .and_then(crate::motion::Motion::unpack)
+            .and_then(|motion| crate::motion::Motion::unpack(motion.first))
             .is_some_and(|m| m.skip)
     }
 
@@ -6348,16 +7130,17 @@ impl CuTreeState<'_> {
         row: usize,
         col: usize,
         size: usize,
-        motion: Option<crate::ibc::FieldEntry>,
+        motion: Option<CuMotion>,
     ) {
         if self.inter_ref.is_none() {
             return;
         }
-        let entry = motion.unwrap_or(crate::ibc::BV_INTRA);
-        for br in 0..size / 4 {
-            let base = (row / 4 + br) * self.mode_stride + col / 4;
-            self.bv_map[base..base + size / 4].fill(entry);
-        }
+        motion
+            .unwrap_or(CuMotion {
+                first: crate::ibc::BV_INTRA,
+                second: None,
+            })
+            .write(&mut *self.bv_map, self.mode_stride, row, col, size);
     }
 
     fn start_qg(&mut self, row: usize, col: usize, size: usize) {
@@ -6523,7 +7306,7 @@ fn encode_cu_leaf<W: CabacWriter>(
             row,
             col,
             size,
-            motion.unwrap_or(crate::ibc::BV_INTRA),
+            motion.expect("checked by the guard"),
         ),
         None => mark_deblock_edges(
             &mut *state.edge_v,
@@ -6546,17 +7329,16 @@ fn encode_cu_leaf<W: CabacWriter>(
             bv,
         ),
     }
-    let entry = motion.unwrap_or_else(|| {
-        state
-            .scratch
-            .last_cu_bv
-            .map(|bv| crate::ibc::pack_bv(bv.0, bv.1))
-            .unwrap_or(crate::ibc::BV_INTRA)
-    });
-    for br in 0..(size / 4) {
-        let base = (row / 4 + br) * state.mode_stride + col / 4;
-        state.bv_map[base..base + size / 4].fill(entry);
-    }
+    motion
+        .unwrap_or_else(|| CuMotion {
+            first: state
+                .scratch
+                .last_cu_bv
+                .map(|bv| crate::ibc::pack_bv(bv.0, bv.1))
+                .unwrap_or(crate::ibc::BV_INTRA),
+            second: None,
+        })
+        .write(&mut *state.bv_map, state.mode_stride, row, col, size);
     fill_cu_depth(&mut *state.cu_depth, row, col, size, depth, state.cu_stride);
 }
 
