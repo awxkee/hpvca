@@ -151,6 +151,11 @@ pub struct VideoConfig {
     pub preset: VideoPreset,
     /// What decides the quantization of each picture.
     pub rate_control: RateControl,
+    /// Strength of activity-based adaptive quantization, which spends
+    /// fewer bits on busy texture and more on smooth areas: 1.0 is the
+    /// still-image tuning, 0.0 turns it off (the lookahead still shifts
+    /// quality towards what later pictures reuse).
+    pub aq_strength: f32,
 }
 
 /// What decides how finely pictures are quantized.
@@ -530,6 +535,7 @@ impl Default for VideoConfig {
             picture_hash: false,
             preset: VideoPreset::default(),
             rate_control: RateControl::default(),
+            aq_strength: 0.5,
         }
     }
 }
@@ -631,6 +637,8 @@ struct Pending {
     /// Weighted prediction from the previous frame, when the analysis found
     /// that a brightness change separates the two.
     weights: Option<PredWeights>,
+    /// The analysis B pictures use when the adjacent P prediction uses weights.
+    unweighted: Option<lookahead::Analysis>,
 }
 
 /// The stream format, fixed by the first frame.
@@ -701,9 +709,9 @@ struct Placed {
     poc: u32,
     /// [`VideoEncoder::persistence_deltas`] and their blocks per row.
     persistence: Option<(Vec<i8>, usize)>,
-    /// How the last anchor predicts this frame, when frames lie between the
-    /// two: what it is coded with if it becomes the next anchor.
-    from_anchor: Option<Prediction>,
+    /// The last anchor's POC and its prediction of this frame, when frames
+    /// lie between the two. It may supply either a P or a B picture's L0.
+    from_anchor: Option<(u32, Prediction)>,
 }
 
 /// A reference picture held for later pictures of the GOP.
@@ -718,15 +726,22 @@ struct DpbPic {
 struct Prediction {
     /// Change score without weighted prediction.
     plain_score: f32,
-    /// Change score as the encoder will experience it: with weighted
-    /// prediction where that is adopted.
-    coded_score: f32,
     /// See [`Pending::same_scene`].
     same_scene: bool,
-    blocks: Vec<u8>,
-    info: Vec<lookahead::BlockInfo>,
-    stride: usize,
+    /// Prediction with the weights when they were adopted.
+    coded: lookahead::Analysis,
     weights: Option<PredWeights>,
+    /// The unweighted analysis, retained when a B picture might use it.
+    unweighted: Option<lookahead::Analysis>,
+}
+
+impl Prediction {
+    fn unweighted(&self) -> Option<&lookahead::Analysis> {
+        self.weights
+            .is_none()
+            .then_some(&self.coded)
+            .or(self.unweighted.as_ref())
+    }
 }
 
 /// Analyse predicting `cur` from `prev`, with weighted prediction if a
@@ -735,6 +750,7 @@ fn predict_from(
     prev: &lookahead::Lowres,
     cur: &lookahead::Lowres,
     pool: &crate::pool::ThreadPool,
+    keep_unweighted: bool,
 ) -> Prediction {
     let analysis = lookahead::analyse(prev, cur, Some(pool));
     // A fade or a flash: if giving the reference this picture's brightness
@@ -746,31 +762,27 @@ fn predict_from(
         if with_weights.score < WEIGHTED_GAIN * analysis.score {
             return Prediction {
                 plain_score: analysis.score,
-                coded_score: with_weights.score,
                 // A cut into a low-contrast shot also "improves" under
                 // weights (the reference is flattened towards the new
                 // picture's mean) without becoming predictable. Only a
                 // weighted score that shows the same scene may overrule the
                 // plain one.
                 same_scene: with_weights.score < lookahead::SAME_SCENE,
-                blocks: with_weights.blocks,
-                info: with_weights.info,
-                stride: with_weights.stride,
+                coded: with_weights,
                 weights: Some(PredWeights {
                     delta_weight,
                     luma_offset,
                 }),
+                unweighted: keep_unweighted.then_some(analysis),
             };
         }
     }
     Prediction {
         plain_score: analysis.score,
-        coded_score: analysis.score,
         same_scene: false,
-        blocks: analysis.blocks,
-        info: analysis.info,
-        stride: analysis.stride,
+        coded: analysis,
         weights: None,
+        unweighted: None,
     }
 }
 
@@ -913,6 +925,7 @@ impl VideoEncoder {
         let mut blocks = (Vec::new(), 0);
         let mut info = (Vec::new(), 0);
         let mut weights = None;
+        let mut unweighted = None;
         let (mut coded_score, mut same_scene) = (0.0, false);
         let analysis = (self.cfg.gop.scene_cut == SceneCut::Adaptive).then(|| {
             let lowres = lookahead::Lowres::new(frame);
@@ -921,12 +934,13 @@ impl VideoEncoder {
                 None => self.last_coded.as_ref(),
             };
             let score = previous.map_or(0.0, |(prev, _)| {
-                let prediction = predict_from(prev, &lowres, &self.pool);
-                coded_score = prediction.coded_score;
+                let prediction = predict_from(prev, &lowres, &self.pool, self.mini_len > 1);
+                coded_score = prediction.coded.score;
                 same_scene = prediction.same_scene;
-                blocks = (prediction.blocks, prediction.stride);
-                info = (prediction.info, prediction.stride);
+                blocks = (prediction.coded.blocks, prediction.coded.stride);
+                info = (prediction.coded.info, prediction.coded.stride);
                 weights = prediction.weights;
+                unweighted = prediction.unweighted;
                 prediction.plain_score
             });
             if previous.is_none() {
@@ -953,6 +967,7 @@ impl VideoEncoder {
             blocks,
             info,
             weights,
+            unweighted,
         });
         while self.pending.len() > self.cfg.lookahead {
             self.encode_next()?;
@@ -1062,11 +1077,11 @@ impl VideoEncoder {
         }
         placed.from_anchor = self.predict_from_anchor(&placed);
         if self.mini.len() == 1
-            && let (Some(adapt), Some(from_anchor)) = (&mut self.adapt, &placed.from_anchor)
+            && let (Some(adapt), Some((_, from_anchor))) = (&mut self.adapt, &placed.from_anchor)
         {
             // How much of the frame the anchor two frames back fails to
             // predict, against predicting it from itself.
-            let direct: f32 = from_anchor.info.iter().map(|b| b.inter).sum();
+            let direct: f32 = from_anchor.coded.info.iter().map(|b| b.inter).sum();
             let intra: f32 = placed.frame.info.0.iter().map(|b| b.intra).sum();
             if intra > 0.0 {
                 adapt.note_two_apart(f64::from(direct / intra));
@@ -1076,8 +1091,11 @@ impl VideoEncoder {
             // The frame opens the next mini-GOP, right after its new anchor.
             self.code_mini_gop()?;
             placed.from_anchor = None;
-        } else if let Some(prior) = self.mini.last_mut() {
-            // Only the last waiting frame can become the next anchor.
+        } else if self.mini.len() > self.mini_len / 2
+            && let Some(prior) = self.mini.last_mut()
+        {
+            // Once passed as an anchor candidate, a frame beyond the
+            // midpoint cannot use the original anchor as a B reference.
             prior.from_anchor = None;
         }
         self.mini.push(placed);
@@ -1090,11 +1108,13 @@ impl VideoEncoder {
 
     /// The lookahead's view of predicting `placed` from the last anchor,
     /// when frames wait between the two.
-    fn predict_from_anchor(&self, placed: &Placed) -> Option<Prediction> {
+    fn predict_from_anchor(&self, placed: &Placed) -> Option<(u32, Prediction)> {
         let anchor = self.mini.first()?.poc - 1;
         let past = self.dpb.iter().find(|pic| pic.poc == anchor)?;
         let (current, _) = placed.frame.analysis.as_ref()?;
-        Some(predict_from(past.lowres.as_ref()?, current, &self.pool))
+        let keep_unweighted = self.mini.len() < self.mini_len / 2;
+        let prediction = predict_from(past.lowres.as_ref()?, current, &self.pool, keep_unweighted);
+        Some((anchor, prediction))
     }
 
     /// Whether making `placed` the next anchor, with the frames waiting in
@@ -1102,11 +1122,11 @@ impl VideoEncoder {
     /// mini-GOP at the frame before it; see [`FAR_ANCHOR_CHAIN`] and
     /// [`FAR_ANCHOR_NEAR_INTRA`].
     fn far_anchor_is_worse(&self, placed: &Placed) -> bool {
-        let Some(from_anchor) = &placed.from_anchor else {
+        let Some((_, from_anchor)) = &placed.from_anchor else {
             return false;
         };
         let cost = |info: &[lookahead::BlockInfo]| info.iter().map(|b| b.inter).sum::<f32>();
-        let direct = cost(&from_anchor.info);
+        let direct = cost(&from_anchor.coded.info);
         let own = cost(&placed.frame.info.0);
         let chain = own + self.mini.iter().map(|f| cost(&f.frame.info.0)).sum::<f32>();
         let intra: f32 = placed.frame.info.0.iter().map(|b| b.intra).sum();
@@ -1281,6 +1301,8 @@ impl VideoEncoder {
             self.seq,
             self.mini_len > 1,
         );
+        let mut stream = stream;
+        stream.aq_strength = self.cfg.aq_strength;
         for nalu in stream.parameter_sets(frame, base.color.cicp.as_ref()) {
             write_annex_b(&mut self.headers, &nalu);
         }
@@ -1400,12 +1422,17 @@ impl VideoEncoder {
         let pending = &placed.frame;
         let current = pending.analysis.as_ref().map(|(lowres, _)| lowres);
         let adjacent = distance(l0) == 1;
+        let from_anchor = placed
+            .from_anchor
+            .as_ref()
+            .filter(|(anchor, _)| *anchor == l0.poc)
+            .map(|(_, prediction)| prediction);
         let (computed, past_analysis, future_analysis);
-        let from_l0: Option<&Prediction> = match (&placed.from_anchor, current, &l0.lowres) {
+        let from_l0: Option<&Prediction> = match (from_anchor, current, &l0.lowres) {
             _ if adjacent => None,
             (Some(known), ..) if l1.is_none() => Some(known),
             (_, Some(current), Some(past)) if l1.is_none() => {
-                computed = predict_from(past, current, pool);
+                computed = predict_from(past, current, pool, false);
                 Some(&computed)
             }
             _ => None,
@@ -1415,22 +1442,34 @@ impl VideoEncoder {
             (Some(current), Some(past), Some(future)) => {
                 // The adjacent past picture was already analysed when this
                 // frame arrived. A weighted analysis only applies to P.
-                let (blocks, stride, score, info) = if adjacent && pending.weights.is_none() {
-                    (
-                        &pending.blocks.0,
-                        pending.blocks.1,
-                        pending.coded_score,
-                        &pending.info.0,
-                    )
-                } else {
-                    past_analysis = lookahead::analyse(past, current, Some(pool));
-                    (
-                        &past_analysis.blocks,
-                        past_analysis.stride,
-                        past_analysis.score,
-                        &past_analysis.info,
-                    )
-                };
+                let (blocks, stride, score, info): (&[u8], _, _, &[_]) =
+                    if adjacent && pending.weights.is_none() {
+                        (
+                            &pending.blocks.0,
+                            pending.blocks.1,
+                            pending.coded_score,
+                            &pending.info.0,
+                        )
+                    } else {
+                        let unweighted = if adjacent {
+                            pending.unweighted.as_ref()
+                        } else {
+                            from_anchor.and_then(Prediction::unweighted)
+                        };
+                        let unweighted = match unweighted {
+                            Some(known) => known,
+                            None => {
+                                past_analysis = lookahead::analyse(past, current, Some(pool));
+                                &past_analysis
+                            }
+                        };
+                        (
+                            &unweighted.blocks,
+                            unweighted.stride,
+                            unweighted.score,
+                            &unweighted.info,
+                        )
+                    };
                 future_analysis = lookahead::analyse(future, current, Some(pool));
                 let either: Vec<u8> = blocks
                     .iter()
@@ -1441,7 +1480,7 @@ impl VideoEncoder {
                     either,
                     stride,
                     score.min(future_analysis.score),
-                    [info.as_slice(), future_analysis.info.as_slice()],
+                    [info, future_analysis.info.as_slice()],
                 ))
             }
             _ => None,
@@ -1452,11 +1491,11 @@ impl VideoEncoder {
             match (&both, from_l0) {
                 (Some((either, stride, score, info)), _) => (either, *stride, *score, None, *info),
                 (None, Some(p)) => (
-                    &p.blocks,
-                    p.stride,
-                    p.coded_score,
+                    &p.coded.blocks,
+                    p.coded.stride,
+                    p.coded.score,
                     p.weights,
-                    [&p.info, &[]],
+                    [&p.coded.info, &[]],
                 ),
                 (None, None) if adjacent && l1.is_none() => (
                     &pending.blocks.0,

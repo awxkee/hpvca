@@ -97,22 +97,14 @@ static INV_ANGLE: [i32; 35] = [
 pub(crate) const PLANAR: u8 = 0;
 pub(crate) const DC: u8 = 1;
 
-/// Reusable state for angular prediction. Horizontal modes cache their projected
-/// index/fraction pairs so output can be written in contiguous rows without
-/// rebuilding or clearing temporary arrays for every candidate.
+/// Reference line for angular modes that project past the corner.
 pub(crate) struct AngularScratch {
-    refs: [i32; 193],
-    indices: [i32; 32],
-    fractions: [i32; 32],
+    refs: [u16; 64],
 }
 
 impl AngularScratch {
     pub(crate) const fn new() -> Self {
-        Self {
-            refs: [0; 193],
-            indices: [0; 32],
-            fractions: [0; 32],
-        }
+        Self { refs: [0; 64] }
     }
 }
 
@@ -269,128 +261,72 @@ fn predict_angular_n<const N: usize>(
             (left, above)
         };
 
-        if angle > 0 {
-            // The ±32 projection lands exactly on integer references. Both
-            // positive extreme modes become one contiguous row copy.
-            if angle == 32 {
-                for (offset, row) in pred.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                    row.copy_from_slice(&main[offset + 1..offset + N + 1]);
+        let rows = pred.as_chunks_mut::<N>().0;
+        if angle == 32 {
+            for (offset, row) in rows.iter_mut().enumerate() {
+                row.copy_from_slice(&main[offset + 1..offset + N + 1]);
+            }
+            return;
+        }
+
+        // For negative angles, place the corner just before the main edge.
+        // The first output sample uses reference 1 + (pos >> 5).
+        let (refs, base) = if angle < 0 {
+            scratch.refs[N - 1] = corner;
+            scratch.refs[N..2 * N].copy_from_slice(&main[..N]);
+            let inv = INV_ANGLE[mode as usize];
+            let first = 1 + ((N as i32 * angle) >> 5);
+            for x in first..0 {
+                let index = ((x * inv + 128) >> 8) as usize;
+                scratch.refs[(N as i32 - 1 + x) as usize] = side[index - 1];
+            }
+            (&scratch.refs[..2 * N], N as i32)
+        } else {
+            (&main[..2 * N], 0)
+        };
+
+        if angle == -32 {
+            for (y, row) in rows.iter_mut().enumerate() {
+                row.copy_from_slice(&refs[N - 1 - y..2 * N - 1 - y]);
+            }
+            return;
+        }
+
+        let project = |outer: usize, dst: &mut [u16; N]| {
+            let pos = (outer as i32 + 1) * angle;
+            let start = (base + (pos >> 5)) as usize;
+            let f = (pos & 31) as u32;
+            // With ±32 handled separately, the second sample is always
+            // available, even where the fractional weight happens to be zero.
+            let samples = &refs[start..start + N + 1];
+            for (out, &[a, b]) in dst.iter_mut().zip(samples.array_windows::<2>()) {
+                *out = (((32 - f) * a as u32 + f * b as u32 + 16) >> 5) as u16;
+            }
+        };
+
+        if vertical {
+            for (y, row) in rows.iter_mut().enumerate() {
+                project(y, row);
+            }
+        } else {
+            // Interpolate contiguous columns, then transpose. This avoids
+            // gathering two references and a weight for each horizontal pixel.
+            let mut cols = [[0u16; N]; N];
+            for (x, col) in cols.iter_mut().enumerate() {
+                project(x, col);
+            }
+            if N <= 8 {
+                for (y, row) in rows.iter_mut().enumerate() {
+                    *row = core::array::from_fn(|x| cols[x][y]);
                 }
                 return;
             }
-
-            // No inverse projection is needed. Reading `main` directly avoids
-            // copying up to 64 references for roughly half of all angular modes.
-            if vertical {
-                for (outer, row) in pred.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                    let pos = (outer as i32 + 1) * angle;
-                    let index = (pos >> 5) as usize;
-                    let fraction = pos & 31;
-                    if fraction == 0 {
-                        row.copy_from_slice(&main[index..index + N]);
-                    } else {
-                        for (dst, pair) in row
-                            .iter_mut()
-                            .zip(main[index..index + N + 1].array_windows::<2>())
-                        {
-                            *dst = (((32 - fraction) * pair[0] as i32
-                                + fraction * pair[1] as i32
-                                + 16)
-                                >> 5) as u16;
-                        }
-                    }
-                }
-            } else {
-                for (outer, (index, fraction)) in scratch.indices[..N]
-                    .iter_mut()
-                    .zip(scratch.fractions[..N].iter_mut())
-                    .enumerate()
-                {
-                    let pos = (outer as i32 + 1) * angle;
-                    *index = pos >> 5;
-                    *fraction = pos & 31;
-                }
-                for (inner, row) in pred.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                    for (dst, (&index, &fraction)) in row
-                        .iter_mut()
-                        .zip(scratch.indices[..N].iter().zip(&scratch.fractions[..N]))
-                    {
-                        let base = inner + index as usize;
-                        let a = main[base] as i32;
-                        *dst = if fraction == 0 {
-                            a as u16
-                        } else {
-                            (((32 - fraction) * a + fraction * main[base + 1] as i32 + 16) >> 5)
-                                as u16
-                        };
-                    }
-                }
-            }
-        } else {
-            // refs[OFF + i] = ref[i]. Negative projection is needed only for
-            // modes 11..25; positive entries beyond N are never addressed.
-            const OFF: usize = 64;
-            scratch.refs[OFF] = corner as i32;
-            for (dst, &src) in scratch.refs[OFF + 1..OFF + 1 + N]
-                .iter_mut()
-                .zip(&main[..N])
-            {
-                *dst = src as i32;
-            }
-            let inv = INV_ANGLE[mode as usize];
-            let last = (N as i32 * angle) >> 5;
-            for x in (last..=-1).rev() {
-                let index = (x * inv + 128) >> 8;
-                scratch.refs[(OFF as i32 + x) as usize] = if index <= 0 {
-                    corner as i32
-                } else {
-                    side[(index - 1) as usize] as i32
-                };
-            }
-
-            if vertical {
-                for (outer, row) in pred.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                    let pos = (outer as i32 + 1) * angle;
-                    let index = pos >> 5;
-                    let fraction = pos & 31;
-                    let start = (OFF as i32 + index + 1) as usize;
-                    if fraction == 0 {
-                        for (dst, &src) in row.iter_mut().zip(&scratch.refs[start..start + N]) {
-                            *dst = src as u16;
-                        }
-                    } else {
-                        for (dst, pair) in row
-                            .iter_mut()
-                            .zip(scratch.refs[start..start + N + 1].array_windows::<2>())
-                        {
-                            *dst =
-                                (((32 - fraction) * pair[0] + fraction * pair[1] + 16) >> 5) as u16;
-                        }
-                    }
-                }
-            } else {
-                for (outer, (index, fraction)) in scratch.indices[..N]
-                    .iter_mut()
-                    .zip(scratch.fractions[..N].iter_mut())
-                    .enumerate()
-                {
-                    let pos = (outer as i32 + 1) * angle;
-                    *index = pos >> 5;
-                    *fraction = pos & 31;
-                }
-                for (inner, row) in pred.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                    for (dst, (&index, &fraction)) in row
-                        .iter_mut()
-                        .zip(scratch.indices[..N].iter().zip(&scratch.fractions[..N]))
-                    {
-                        let base = (OFF as i32 + inner as i32 + index + 1) as usize;
-                        let a = scratch.refs[base];
-                        *dst = if fraction == 0 {
-                            a as u16
-                        } else {
-                            (((32 - fraction) * a + fraction * scratch.refs[base + 1] + 16) >> 5)
-                                as u16
-                        };
+            // For larger blocks keep eight output rows hot and read eight
+            // adjacent values from each column at a time.
+            for (y, block) in rows.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                for (x, col) in cols.iter().enumerate() {
+                    for (r, &value) in block.iter_mut().zip(&col[8 * y..8 * y + 8]) {
+                        r[x] = value;
                     }
                 }
             }
@@ -490,126 +426,90 @@ pub(crate) fn filter_references(
     (fa, fl)
 }
 
-/// Decode-order ("z-scan") index of the 8×8 (luma) / 4×4 (chroma) block that
-/// contains pixel (r, c). CTUs are coded in raster order; within a CTU the four
-/// sub-blocks follow Z-scan [(0,0),(0,1),(1,0),(1,1)]. `blk` is the sub-block
-/// size (8 for luma, 4 for chroma); `ctu` is the CTU size in that plane
-/// (16 luma, 8 chroma); `ctus_x` is the number of CTUs per row.
-fn decode_order(r: usize, c: usize, blk: usize, ctu: usize, ctus_x: usize) -> i64 {
-    let ctu_r = r / ctu;
-    let ctu_c = c / ctu;
-    let ctu_idx = ctu_r * ctus_x + ctu_c;
-    // Sub-block grid position within the CTU (in units of `blk`).
-    let sub_r = (r % ctu) / blk;
-    let sub_c = (c % ctu) / blk;
-    // Hierarchical Z-scan (Morton order): interleave the bits of sub_r and sub_c.
-    // For a 2×2 grid (16-CTU / 8-blk) this reduces to sub_r*2+sub_c.
-    // For a 4×4 grid (32-CTU / 8-blk) it produces the correct nested Z-order:
-    //   the CTB splits into four quadrants (Z-scan), each into four CUs (Z-scan).
-    let grid = ctu / blk; // sub-blocks per side (2 or 4)
-    let mut z: u64 = 0;
-    let mut bit = 0;
-    let mut sr = sub_r as u64;
-    let mut sc = sub_c as u64;
-    let mut g = grid;
-    while g > 1 {
-        z |= (sc & 1) << (2 * bit);
-        z |= (sr & 1) << (2 * bit + 1);
-        sr >>= 1;
-        sc >>= 1;
-        bit += 1;
-        g >>= 1;
-    }
-    let cells = (grid * grid) as i64;
-    (ctu_idx as i64) * cells + z as i64
-}
-
-/// Returns true if neighbor pixel (nr,nc) was already reconstructed when coding
-/// the block whose top-left is (block_row, block_col).
-#[allow(clippy::too_many_arguments)]
-fn is_available(
-    nr: i64,
-    nc: i64,
-    block_row: usize,
-    block_col: usize,
-    blk: usize,
-    ctu: usize,
-    ctus_x: usize,
+/// Number of decoded samples to the right along the top edge and down the
+/// left edge, in luma units. Raster CTU order and the Morton order within a
+/// CTU both increase along each axis, so each edge has one available prefix.
+#[inline]
+fn reference_spans(
+    row: usize,
+    col: usize,
     width: usize,
     height: usize,
-) -> bool {
-    if nr < 0 || nc < 0 || nr as usize >= height || nc as usize >= width {
-        return false;
-    }
-    let cur = decode_order(block_row, block_col, blk, ctu, ctus_x);
-    let nb = decode_order(nr as usize, nc as usize, blk, ctu, ctus_x);
-    nb < cur
+    ctu: usize,
+    min_pu: usize,
+) -> (usize, usize) {
+    debug_assert!(row < height && col < width);
+    debug_assert!(ctu.is_power_of_two() && min_pu.is_power_of_two());
+    debug_assert!(col.is_multiple_of(min_pu));
+
+    // In Morton order the row bit at each level precedes the column bit.
+    // Stepping up changes the row's lowest set bit b from 1 to 0. Columns
+    // can therefore advance to the end of the aligned 2b-wide group. When
+    // stepping left, the row must instead stay within the b-high group.
+    let remaining = |pos: usize, span: usize| span - (pos & (span - 1));
+    let above = if row == 0 {
+        0
+    } else if row.is_multiple_of(ctu) {
+        // The entire preceding CTU row has already been decoded.
+        width - col
+    } else {
+        // The lower stacked 4:2:2 block may start inside a minimum PU.
+        // Its upper sibling in that same PU is available too.
+        let span = (2 * (row & row.wrapping_neg())).max(min_pu);
+        remaining(col, span).min(width - col)
+    };
+    let left = if col == 0 {
+        0
+    } else {
+        // At a CTU boundary only the current CTU row is available.
+        let span = (col & col.wrapping_neg()).min(ctu);
+        remaining(row, span).min(height - row)
+    };
+    (above, left)
 }
 
-/// Extract reference samples for an N×N block at (block_row, block_col),
-/// returning (corner, above[n+1], left[n+1]) following the HEVC reference-sample
-/// substitution process (§8.4.4.2.2): unavailable samples are propagated from the
-/// nearest available sample, scanning from bottom-left up the left column, through
-/// the corner, then left-to-right along the top. If no sample is available, all
-/// are set to 128 (1 << (bitDepth-1)).
-///
-/// `ctu` is the CTU size in this plane and `ctus_x` the CTUs per row; together
-/// with the block size `n` these drive the decode-order availability test so the
-/// encoder never references a neighbor the decoder has not yet reconstructed.
-/// Shared reference-sample substitution (HEVC §8.4.4.2.1): fill unavailable
-/// reference positions from their available neighbors along the scan order
-/// (bottom-left → corner → top-right). `above`/`left` carry the raw samples;
-/// the `avail_*` flags say which were populated.
-#[allow(clippy::too_many_arguments)]
-fn substitute_refs(
-    mut corner: u16,
-    mut above: [u16; 65],
-    mut left: [u16; 65],
-    avail_corner: bool,
-    avail_above: &[bool; 65],
-    avail_left: &[bool; 65],
-    ext: usize,
+/// HEVC reference substitution scans bottom-left through the corner to
+/// top-right. With prefix availability this just extends the last sample of
+/// each edge, or the corner when an entire edge is missing.
+#[inline]
+fn gather_refs(
+    plane: &[u16],
+    stride: usize,
+    row: usize,
+    col: usize,
+    n: usize,
+    available: (usize, usize),
     neutral: u16,
 ) -> (u16, [u16; 65], [u16; 65]) {
-    let any = avail_corner
-        || avail_above[..=ext].iter().any(|&a| a)
-        || avail_left[..=ext].iter().any(|&a| a);
-    if !any {
+    if available == (0, 0) {
         return (neutral, [neutral; 65], [neutral; 65]);
     }
-    let total = (ext + 1) + 1 + (ext + 1);
-    const MAXT: usize = 131;
-    let mut vals = [0u16; MAXT];
-    let mut av = [false; MAXT];
-    for i in 0..=ext {
-        vals[i] = left[ext - i];
-        av[i] = avail_left[ext - i];
+    let len = 2 * n + 1;
+    let top_len = available.0.min(len);
+    let left_len = available.1.min(len);
+    let mut above = [0u16; 65];
+    let mut left = [0u16; 65];
+    let base = row * stride + col;
+    if top_len != 0 {
+        let start = base - stride;
+        above[..top_len].copy_from_slice(&plane[start..start + top_len]);
     }
-    vals[ext + 1] = corner;
-    av[ext + 1] = avail_corner;
-    for i in 0..=ext {
-        vals[(ext + 2) + i] = above[i];
-        av[(ext + 2) + i] = avail_above[i];
-    }
-    let first = av[..total].iter().position(|&a| a).unwrap();
-    let firstval = vals[first];
-    for k in 0..first {
-        vals[k] = firstval;
-        av[k] = true;
-    }
-    for k in 1..total {
-        if !av[k] {
-            vals[k] = vals[k - 1];
-            av[k] = true;
+    if left_len != 0 {
+        for (i, dst) in left[..left_len].iter_mut().enumerate() {
+            *dst = plane[base - 1 + i * stride];
         }
     }
-    for i in 0..=ext {
-        left[ext - i] = vals[i];
-    }
-    corner = vals[ext + 1];
-    for i in 0..=ext {
-        above[i] = vals[(ext + 2) + i];
-    }
+    let corner = if top_len == 0 {
+        left[0]
+    } else if left_len == 0 {
+        above[0]
+    } else {
+        plane[base - stride - 1]
+    };
+    let last_top = above[..top_len].last().copied().unwrap_or(corner);
+    let last_left = left[..left_len].last().copied().unwrap_or(corner);
+    above[top_len..len].fill(last_top);
+    left[left_len..len].fill(last_left);
     (corner, above, left)
 }
 
@@ -637,119 +537,40 @@ pub(crate) struct ChromaRefGeometry {
     pub(crate) neutral: u16,
 }
 
-/// Gather chroma reference samples for **both** the Cb and Cr planes in one
-/// pass. The availability of each reference position depends only on geometry
-/// (the luma decode order), not on the plane data, so the per-sample Morton
-/// `decode_order` work — the dominant cost — is done once and shared, instead of
-/// being recomputed identically for Cb and then Cr.
+/// Both chroma components share the same luma decode-order boundaries.
 #[allow(clippy::type_complexity)]
 pub(crate) fn get_reference_samples_chroma_pair(
     plane_cb: &[u16],
     plane_cr: &[u16],
     geo: ChromaRefGeometry,
 ) -> ((u16, [u16; 65], [u16; 65]), (u16, [u16; 65], [u16; 65])) {
-    let ChromaRefGeometry {
-        stride,
-        block_row,
-        block_col,
-        chroma_h,
-        n,
-        sub_w,
-        sub_h,
-        luma_w,
-        luma_h,
-        luma_ctus_x,
-        min_luma_pu,
-        cur_luma_row,
-        cur_luma_col,
-        neutral,
-    } = geo;
-    let width = stride;
-    let ext = 2 * n;
-    const MAXE: usize = 65;
-    let mut cb_above = [0u16; MAXE];
-    let mut cb_left = [0u16; MAXE];
-    let mut cr_above = [0u16; MAXE];
-    let mut cr_left = [0u16; MAXE];
-    let mut avail_above = [false; MAXE];
-    let mut avail_left = [false; MAXE];
-    let mut cb_corner = 0u16;
-    let mut cr_corner = 0u16;
-    let mut avail_corner = false;
-
-    let cur_luma = decode_order(cur_luma_row, cur_luma_col, min_luma_pu, 64, luma_ctus_x);
-    let avail = |nr: i64, nc: i64, block_row: usize| -> bool {
-        if nr < 0 || nc < 0 || nr as usize >= chroma_h || nc as usize >= width {
-            return false;
-        }
-        let lr = (nr as usize) * sub_h;
-        let lc = (nc as usize) * sub_w;
-        if lr >= luma_h || lc >= luma_w {
-            return false;
-        }
-        let nb_luma = decode_order(lr, lc, min_luma_pu, 64, luma_ctus_x);
-        if nb_luma < cur_luma {
-            return true;
-        }
-        nb_luma == cur_luma && (nr as usize) < block_row
+    debug_assert_eq!(geo.luma_ctus_x, geo.luma_w.div_ceil(64));
+    debug_assert_eq!(geo.cur_luma_row, geo.block_row * geo.sub_h);
+    debug_assert_eq!(geo.cur_luma_col, geo.block_col * geo.sub_w);
+    let (above, left) = reference_spans(
+        geo.cur_luma_row,
+        geo.cur_luma_col,
+        geo.luma_w,
+        geo.luma_h,
+        64,
+        geo.min_luma_pu,
+    );
+    let available = (
+        above.div_ceil(geo.sub_w).min(geo.stride - geo.block_col),
+        left.div_ceil(geo.sub_h).min(geo.chroma_h - geo.block_row),
+    );
+    let gather = |plane| {
+        gather_refs(
+            plane,
+            geo.stride,
+            geo.block_row,
+            geo.block_col,
+            geo.n,
+            available,
+            geo.neutral,
+        )
     };
-
-    {
-        let nr = block_row as i64 - 1;
-        let nc = block_col as i64 - 1;
-        if avail(nr, nc, block_row) {
-            let idx = (nr as usize) * stride + nc as usize;
-            cb_corner = plane_cb[idx];
-            cr_corner = plane_cr[idx];
-            avail_corner = true;
-        }
-    }
-    {
-        let nr = block_row as i64 - 1;
-        for i in 0..=ext {
-            let nc = block_col as i64 + i as i64;
-            if avail(nr, nc, block_row) {
-                let idx = (nr as usize) * stride + nc as usize;
-                cb_above[i] = plane_cb[idx];
-                cr_above[i] = plane_cr[idx];
-                avail_above[i] = true;
-            }
-        }
-    }
-    {
-        let nc = block_col as i64 - 1;
-        for i in 0..=ext {
-            let nr = block_row as i64 + i as i64;
-            if avail(nr, nc, block_row) {
-                let idx = (nr as usize) * stride + nc as usize;
-                cb_left[i] = plane_cb[idx];
-                cr_left[i] = plane_cr[idx];
-                avail_left[i] = true;
-            }
-        }
-    }
-
-    let cb = substitute_refs(
-        cb_corner,
-        cb_above,
-        cb_left,
-        avail_corner,
-        &avail_above,
-        &avail_left,
-        ext,
-        neutral,
-    );
-    let cr = substitute_refs(
-        cr_corner,
-        cr_above,
-        cr_left,
-        avail_corner,
-        &avail_above,
-        &avail_left,
-        ext,
-        neutral,
-    );
-    (cb, cr)
+    (gather(plane_cb), gather(plane_cr))
 }
 
 /// Geometry inputs for luma reference-sample gathering: block position, plane
@@ -774,108 +595,25 @@ pub(crate) fn get_reference_samples(
     plane: &[u16],
     geo: LumaRefGeometry,
 ) -> (u16, [u16; 65], [u16; 65]) {
-    let LumaRefGeometry {
-        stride,
-        block_row,
-        block_col,
-        height,
-        n,
-        ctu,
-        ctus_x,
-        min_pu,
-        neutral,
-    } = geo;
-    let width = stride;
-    let ext = 2 * n; // gather 2N samples per side so the filter can process index N.
-    // ext <= 64 (n <= 32); reference rows live entirely on the stack.
-    const MAXE: usize = 65; // ext+1 <= 65 (n<=32)
-    let mut above = [0u16; MAXE]; // above[0..2n] (returned)
-    let mut left = [0u16; MAXE]; // left[0..2n]  (returned)
-    let mut avail_above = [false; MAXE];
-    let mut avail_left = [false; MAXE];
-    let mut corner = 0u16;
-    let mut avail_corner = false;
-
-    // Corner (above-left)
-    {
-        let nr = block_row as i64 - 1;
-        let nc = block_col as i64 - 1;
-        if is_available(
-            nr, nc, block_row, block_col, min_pu, ctu, ctus_x, width, height,
-        ) {
-            corner = plane[(nr as usize) * stride + nc as usize];
-            avail_corner = true;
-        }
-    }
-    // Above row: above[i] at (block_row-1, block_col+i), i=0..=2n
-    {
-        let nr = block_row as i64 - 1;
-        for i in 0..=ext {
-            let nc = block_col as i64 + i as i64;
-            if is_available(
-                nr, nc, block_row, block_col, min_pu, ctu, ctus_x, width, height,
-            ) {
-                above[i] = plane[(nr as usize) * stride + nc as usize];
-                avail_above[i] = true;
-            }
-        }
-    }
-    // Left col: left[i] at (block_row+i, block_col-1), i=0..=2n
-    {
-        let nc = block_col as i64 - 1;
-        for i in 0..=ext {
-            let nr = block_row as i64 + i as i64;
-            if is_available(
-                nr, nc, block_row, block_col, min_pu, ctu, ctus_x, width, height,
-            ) {
-                left[i] = plane[(nr as usize) * stride + nc as usize];
-                avail_left[i] = true;
-            }
-        }
-    }
-
-    let any = avail_corner || avail_above.iter().any(|&a| a) || avail_left.iter().any(|&a| a);
-    if !any {
-        return (neutral, [neutral; 65], [neutral; 65]);
-    }
-
-    // Ordered scan: bottom-most left (left[2n]) up to left[0], corner, above[0..2n].
-    // total = 2*(ext+1)+1 <= 131; keep the scratch on the stack.
-    let total = (ext + 1) + 1 + (ext + 1);
-    const MAXT: usize = 131;
-    let mut vals = [0u16; MAXT];
-    let mut av = [false; MAXT];
-    for i in 0..=ext {
-        vals[i] = left[ext - i];
-        av[i] = avail_left[ext - i];
-    }
-    vals[ext + 1] = corner;
-    av[ext + 1] = avail_corner;
-    for i in 0..=ext {
-        vals[(ext + 2) + i] = above[i];
-        av[(ext + 2) + i] = avail_above[i];
-    }
-    let first = av[..total].iter().position(|&a| a).unwrap();
-    let firstval = vals[first];
-    for k in 0..first {
-        vals[k] = firstval;
-        av[k] = true;
-    }
-    for k in 1..total {
-        if !av[k] {
-            vals[k] = vals[k - 1];
-            av[k] = true;
-        }
-    }
-    for i in 0..=ext {
-        left[ext - i] = vals[i];
-    }
-    corner = vals[ext + 1];
-    for i in 0..=ext {
-        above[i] = vals[(ext + 2) + i];
-    }
-
-    (corner, above, left)
+    debug_assert_eq!(geo.ctus_x, geo.stride.div_ceil(geo.ctu));
+    debug_assert!(geo.block_row.is_multiple_of(geo.min_pu));
+    let available = reference_spans(
+        geo.block_row,
+        geo.block_col,
+        geo.stride,
+        geo.height,
+        geo.ctu,
+        geo.min_pu,
+    );
+    gather_refs(
+        plane,
+        geo.stride,
+        geo.block_row,
+        geo.block_col,
+        geo.n,
+        available,
+        geo.neutral,
+    )
 }
 
 /// Integer residual `orig[i] - pred[i]` as `i32` into reusable storage.
@@ -919,6 +657,36 @@ pub(crate) fn reconstruct_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_spans_match_morton_order() {
+        // Partial right and bottom CTUs. Check each sample against an
+        // independent Z-order walk, including the lower 4:2:2 TB in a PU.
+        let (w, h) = (152usize, 136usize);
+        for pu in [4usize, 8, 16, 32] {
+            let order = |row: usize, col: usize| {
+                let mut z = 0;
+                let mut side = 64;
+                while side > pu {
+                    side /= 2;
+                    z = 4 * z + 2 * ((row / side) & 1) + ((col / side) & 1);
+                }
+                (row / 64, col / 64, z)
+            };
+            for row in (0..h).step_by(pu / 2) {
+                for col in (0..w).step_by(pu) {
+                    let cur = order(row, col);
+                    let (above, left) = reference_spans(row, col, w, h, 64, pu);
+                    for x in col..w {
+                        assert_eq!(x - col < above, row > 0 && order(row - 1, x) <= cur);
+                    }
+                    for y in row..h {
+                        assert_eq!(y - row < left, col > 0 && order(y, col - 1) < cur);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn chroma_444_nxn_uses_four_sample_decode_order() {
@@ -976,6 +744,59 @@ mod tests {
             &mut scratch,
         );
         pred
+    }
+
+    #[test]
+    fn angular_modes_match_scalar_projection() {
+        let mut scratch = AngularScratch::new();
+        let mut pred = [0u16; 1024];
+        for max in [255u16, 1023, 4095] {
+            let corner = max / 3;
+            for n in [4, 8, 16, 32] {
+                let above: Vec<_> = (0..2 * n).map(|x| (347 * x as u16 + 13) & max).collect();
+                let left: Vec<_> = (0..2 * n).map(|y| (523 * y as u16 + 87) & max).collect();
+                for mode in 2..=34 {
+                    predict_angular_into(
+                        corner,
+                        &above,
+                        &left,
+                        n,
+                        mode,
+                        false,
+                        max as i32,
+                        &mut pred[..n * n],
+                        &mut scratch,
+                    );
+                    let (main, side) = if mode >= 18 {
+                        (&above, &left)
+                    } else {
+                        (&left, &above)
+                    };
+                    let sample = |i: i32| match i {
+                        0 => corner,
+                        1.. => main[i as usize - 1],
+                        _ => side[((i * INV_ANGLE[mode as usize] + 128) >> 8) as usize - 1],
+                    } as i32;
+                    for y in 0..n {
+                        for x in 0..n {
+                            let (outer, inner) = if mode >= 18 { (y, x) } else { (x, y) };
+                            let pos = (outer as i32 + 1) * INTRA_PRED_ANGLE[mode as usize];
+                            let i = inner as i32 + 1 + (pos >> 5);
+                            let f = pos & 31;
+                            let mut value = sample(i);
+                            if f != 0 {
+                                value += ((sample(i + 1) - value) * f + 16) >> 5;
+                            }
+                            assert_eq!(
+                                pred[y * n + x],
+                                value as u16,
+                                "mode {mode}, n={n}, x={x}, y={y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

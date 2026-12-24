@@ -31,140 +31,141 @@ use core::arch::x86_64::*;
 
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn satd_avx2(orig: &[u16], pred: &[u16], n: usize) -> u32 {
-    assert!(matches!(n, 4 | 8 | 16 | 32));
-    assert!(orig.len() >= n * n && pred.len() >= n * n);
-    let orig = &orig[..n * n];
-    let pred = &pred[..n * n];
+    match n {
+        4 => satd_n::<4>(orig, pred),
+        8 => satd_n::<8>(orig, pred),
+        16 => satd_n::<16>(orig, pred),
+        32 => satd_n::<32>(orig, pred),
+        _ => panic!("unsupported SATD block size {n}"),
+    }
+}
 
-    if n == 4 {
-        return satd_4x4(orig, pred);
+#[inline]
+#[target_feature(enable = "avx2")]
+fn satd_n<const N: usize>(orig: &[u16], pred: &[u16]) -> u32 {
+    let orig = &orig[..N * N];
+    let pred = &pred[..N * N];
+    debug_assert!(orig.iter().all(|&v| v <= 4095));
+    debug_assert!(pred.iter().all(|&v| v <= 4095));
+    if N == 4 {
+        // The entire tile fits in two 128-bit vectors, two rows in each.
+        // SAFETY: both slices have 16 samples, at offsets 0 and 8.
+        let load = |i| unsafe {
+            _mm_sub_epi16(
+                _mm_loadu_si128(orig.as_ptr().add(i).cast()),
+                _mm_loadu_si128(pred.as_ptr().add(i).cast()),
+            )
+        };
+        let top = load(0);
+        let bottom = load(8);
+        let sum = _mm_add_epi16(top, bottom);
+        let diff = _mm_sub_epi16(top, bottom);
+        let even = _mm_unpacklo_epi16(sum, diff);
+        let odd = _mm_unpackhi_epi16(sum, diff);
+        let sum = _mm_add_epi16(even, odd);
+        let diff = _mm_sub_epi16(even, odd);
+        let left = _mm_unpacklo_epi16(sum, diff);
+        let right = _mm_unpackhi_epi16(sum, diff);
+        let add = _mm_abs_epi16(_mm_add_epi16(left, right));
+        let sub = _mm_abs_epi16(_mm_sub_epi16(left, right));
+        let max = _mm_max_epi16(_mm_unpacklo_epi64(add, sub), _mm_unpackhi_epi64(add, sub));
+        return sum_lanes(_mm_madd_epi16(max, _mm_set1_epi16(1)));
     }
 
-    let mut total = 0u32;
-    for (orig_band, pred_band) in orig.chunks_exact(n * 4).zip(pred.chunks_exact(n * 4)) {
-        for bx in (0..n).step_by(8) {
-            total += satd_4x8(orig_band, pred_band, n, bx);
+    // Process four tiles at once. For 8x8, pack two bands into the low
+    // and high halves. Wider blocks load four adjacent tiles directly.
+    let mut total = _mm256_setzero_si256();
+    let band = if N == 8 { 8 } else { 4 };
+    for y in (0..N).step_by(band) {
+        for x in (0..N).step_by(16) {
+            let load = |src: &[u16], row: usize| {
+                // SAFETY: for N == 8, rows y+row and y+row+4 have eight
+                // samples each. Otherwise x+16 <= N and y+row < N.
+                unsafe {
+                    let p = src.as_ptr().add((y + row) * N + x);
+                    if N == 8 {
+                        _mm256_loadu2_m128i(p.add(4 * N).cast(), p.cast())
+                    } else {
+                        _mm256_loadu_si256(p.cast())
+                    }
+                }
+            };
+            let row = |i| _mm256_sub_epi16(load(orig, i), load(pred, i));
+            let [a, b, c, d] = [row(0), row(1), row(2), row(3)];
+            let ac = _mm256_add_epi16(a, c);
+            let bd = _mm256_add_epi16(b, d);
+            let ac_diff = _mm256_sub_epi16(a, c);
+            let bd_diff = _mm256_sub_epi16(b, d);
+            total = _mm256_add_epi32(
+                total,
+                finish_tiles(
+                    _mm256_unpacklo_epi16(ac, ac_diff),
+                    _mm256_unpacklo_epi16(bd, bd_diff),
+                ),
+            );
+            total = _mm256_add_epi32(
+                total,
+                finish_tiles(
+                    _mm256_unpackhi_epi16(ac, ac_diff),
+                    _mm256_unpackhi_epi16(bd, bd_diff),
+                ),
+            );
         }
     }
-    total
+    sum_lanes(_mm_add_epi32(
+        _mm256_castsi256_si128(total),
+        _mm256_extracti128_si256::<1>(total),
+    ))
+}
+
+// Complete the vertical Hadamard while transposing. Each 128-bit half
+// holds an independent 4x4 tile. The first horizontal stage is bounded by
+// 8 * 4095 = 32760, so both its signed results and magnitudes fit in i16.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn finish_tiles(even: __m256i, odd: __m256i) -> __m256i {
+    let sum = _mm256_add_epi16(even, odd);
+    let diff = _mm256_sub_epi16(even, odd);
+    let left = _mm256_unpacklo_epi16(sum, diff);
+    let right = _mm256_unpackhi_epi16(sum, diff);
+    let add = _mm256_abs_epi16(_mm256_add_epi16(left, right));
+    let sub = _mm256_abs_epi16(_mm256_sub_epi16(left, right));
+    // Fold normalization into the final butterfly, avoiding a 16-bit
+    // overflow. (|a + b| + |a - b|) / 2 = max(|a|, |b|) exactly.
+    let max = _mm256_max_epi16(
+        _mm256_unpacklo_epi64(add, sub),
+        _mm256_unpackhi_epi64(add, sub),
+    );
+    _mm256_madd_epi16(max, _mm256_set1_epi16(1))
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn hadamard4x2(row: __m256i) -> __m256i {
-    let opposite = _mm256_shuffle_epi32::<0b01_00_11_10>(row);
-    let pair_add = _mm256_add_epi32(row, opposite);
-    let pair_sub = _mm256_sub_epi32(row, opposite);
-    let butterfly = _mm256_unpacklo_epi64(pair_add, pair_sub);
-    let adjacent = _mm256_shuffle_epi32::<0b10_11_00_01>(butterfly);
-    let sum = _mm256_add_epi32(butterfly, adjacent);
-    let difference = _mm256_sub_epi32(butterfly, adjacent);
-    let difference = _mm256_shuffle_epi32::<0b10_10_00_00>(difference);
-    _mm256_blend_epi32::<0b1010_1010>(sum, difference)
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn transpose4x2(rows: [__m256i; 4]) -> [__m256i; 4] {
-    let t0 = _mm256_unpacklo_epi32(rows[0], rows[1]);
-    let t1 = _mm256_unpackhi_epi32(rows[0], rows[1]);
-    let t2 = _mm256_unpacklo_epi32(rows[2], rows[3]);
-    let t3 = _mm256_unpackhi_epi32(rows[2], rows[3]);
-    [
-        _mm256_unpacklo_epi64(t0, t2),
-        _mm256_unpackhi_epi64(t0, t2),
-        _mm256_unpacklo_epi64(t1, t3),
-        _mm256_unpackhi_epi64(t1, t3),
-    ]
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn hadamard4(row: __m128i) -> __m128i {
-    // [x0+x2, x1+x3, x0-x2, x1-x3]
-    let opposite = _mm_shuffle_epi32(row, 0b01_00_11_10);
-    let pair_add = _mm_add_epi32(row, opposite);
-    let pair_sub = _mm_sub_epi32(row, opposite);
-    let butterfly = _mm_unpacklo_epi64(pair_add, pair_sub);
-
-    // [a0+a1, a0-a1, a2+a3, a2-a3]
-    let adjacent = _mm_shuffle_epi32(butterfly, 0b10_11_00_01);
-    let sum = _mm_add_epi32(butterfly, adjacent);
-    let difference = _mm_sub_epi32(butterfly, adjacent);
-    let difference = _mm_shuffle_epi32(difference, 0b10_10_00_00);
-    _mm_blend_epi32(sum, difference, 0b1010)
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn transpose4(rows: [__m128i; 4]) -> [__m128i; 4] {
-    let t0 = _mm_unpacklo_epi32(rows[0], rows[1]);
-    let t1 = _mm_unpackhi_epi32(rows[0], rows[1]);
-    let t2 = _mm_unpacklo_epi32(rows[2], rows[3]);
-    let t3 = _mm_unpackhi_epi32(rows[2], rows[3]);
-    [
-        _mm_unpacklo_epi64(t0, t2),
-        _mm_unpackhi_epi64(t0, t2),
-        _mm_unpacklo_epi64(t1, t3),
-        _mm_unpackhi_epi64(t1, t3),
-    ]
-}
-
-#[target_feature(enable = "avx2")]
-fn satd_4x4(orig: &[u16], pred: &[u16]) -> u32 {
-    let mut rows = [_mm_setzero_si128(); 4];
-    let (orig_rows, orig_remainder) = orig.as_chunks::<4>();
-    let (pred_rows, pred_remainder) = pred.as_chunks::<4>();
-    debug_assert!(orig_remainder.is_empty() && pred_remainder.is_empty());
-    for ((orig_row, pred_row), dst) in orig_rows.iter().zip(pred_rows).zip(&mut rows) {
-        let o16 = unsafe { _mm_loadl_epi64(orig_row.as_ptr().cast()) };
-        let p16 = unsafe { _mm_loadl_epi64(pred_row.as_ptr().cast()) };
-        let difference = _mm_sub_epi32(_mm_cvtepu16_epi32(o16), _mm_cvtepu16_epi32(p16));
-        *dst = hadamard4(difference);
-    }
-
-    // The second separable transform operates on columns. Transposing turns
-    // those columns into SIMD rows and avoids scalar lane extraction.
-    let rows = transpose4(rows);
-    let mut coefficients = _mm_setzero_si128();
-    for row in rows {
-        coefficients = _mm_add_epi32(coefficients, _mm_abs_epi32(hadamard4(row)));
-    }
-    let pair = _mm_hadd_epi32(coefficients, coefficients);
-    let sum = _mm_cvtsi128_si32(_mm_hadd_epi32(pair, pair)) as u32;
-    (sum + 1) >> 1
-}
-
-#[target_feature(enable = "avx2")]
-fn satd_4x8(orig: &[u16], pred: &[u16], stride: usize, column: usize) -> u32 {
-    let mut rows = [_mm256_setzero_si256(); 4];
-    for ((orig_row, pred_row), dst) in orig
-        .chunks_exact(stride)
-        .zip(pred.chunks_exact(stride))
-        .zip(&mut rows)
-    {
-        let orig_chunk = &orig_row[column..].as_chunks::<8>().0[0];
-        let pred_chunk = &pred_row[column..].as_chunks::<8>().0[0];
-        let o16 = unsafe { _mm_loadu_si128(orig_chunk.as_ptr().cast()) };
-        let p16 = unsafe { _mm_loadu_si128(pred_chunk.as_ptr().cast()) };
-        let difference = _mm256_sub_epi32(_mm256_cvtepu16_epi32(o16), _mm256_cvtepu16_epi32(p16));
-        *dst = hadamard4x2(difference);
-    }
-
-    let mut coefficients = _mm256_setzero_si256();
-    for row in transpose4x2(rows) {
-        coefficients = _mm256_add_epi32(coefficients, _mm256_abs_epi32(hadamard4x2(row)));
-    }
-    let pairs = _mm256_hadd_epi32(coefficients, coefficients);
-    let sums = _mm256_hadd_epi32(pairs, pairs);
-    let first = _mm_cvtsi128_si32(_mm256_castsi256_si128(sums)) as u32;
-    let second = _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(sums)) as u32;
-    ((first + 1) >> 1) + ((second + 1) >> 1)
+fn sum_lanes(v: __m128i) -> u32 {
+    let pairs = _mm_add_epi32(v, _mm_srli_si128::<8>(v));
+    _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_srli_si128::<4>(pairs))) as u32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn satd_avx2_maximum_intermediate() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for n in [4, 8, 16, 32] {
+            // One column reaches 32760. Its paired contribution must be
+            // widened before summing with the next two-column result.
+            let orig: [u16; 1024] =
+                std::array::from_fn(|i| if i / n % 4 < 2 || i % 2 == 0 { 4095 } else { 0 });
+            let pred = orig.map(|v| 4095 - v);
+            let scalar = crate::cost::satd_scalar(&orig, &pred, n);
+            assert_eq!(unsafe { satd_avx2(&orig, &pred, n) }, scalar);
+            assert_eq!(unsafe { satd_avx2(&pred, &orig, n) }, scalar);
+        }
+    }
 
     #[test]
     fn satd_avx2_matches_scalar() {
@@ -174,19 +175,20 @@ mod tests {
         let mut orig = [0u16; 1024];
         let mut pred = [0u16; 1024];
         for seed in 0..32u32 {
+            let mask = [4095, 255, 1023][seed as usize % 3];
             let mut state = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
             for (index, (orig, pred)) in orig.iter_mut().zip(&mut pred).enumerate() {
                 state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
                 *orig = if seed == 0 {
                     4095
                 } else {
-                    ((state >> 16) & 4095) as u16
+                    ((state >> 16) & mask) as u16
                 };
                 state ^= (index as u32).wrapping_mul(277_803_737);
                 *pred = if seed == 0 {
                     0
                 } else {
-                    ((state >> 12) & 4095) as u16
+                    ((state >> 12) & mask) as u16
                 };
             }
             for n in [4, 8, 16, 32] {

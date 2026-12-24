@@ -163,12 +163,50 @@ fn row_sad(a: &[u8], b: &[u8]) -> u32 {
     }
 }
 
+/// Two eight-byte rows fill one PSADBW input. Keeping the four partial
+/// sums in SSE2 avoids the cost of assembling and reducing wider vectors
+/// from these short, strided rows.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn sad_8x8(a: &[u8], b: &[u8], stride: usize) -> u32 {
+    use std::arch::x86_64::*;
+    const { assert!(BLOCK == 8) }
+    assert!(stride <= (usize::MAX - 8) / 7);
+    let span = 7 * stride + 8;
+    assert!(a.len() >= span && b.len() >= span);
+    // SAFETY: SSE2 is available on x86-64. Each pair starts on row
+    // 0, 2, 4 or 6, and both slices contain eight bytes through row 7.
+    unsafe {
+        let load = |src: &[u8], row: usize| {
+            let p = src.as_ptr().add(row * stride);
+            _mm_unpacklo_epi64(
+                _mm_loadl_epi64(p.cast()),
+                _mm_loadl_epi64(p.add(stride).cast()),
+            )
+        };
+        let pair = |row| _mm_sad_epu8(load(a, row), load(b, row));
+        let sum = _mm_add_epi32(
+            _mm_add_epi32(pair(0), pair(2)),
+            _mm_add_epi32(pair(4), pair(6)),
+        );
+        _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128::<8>(sum))) as u32
+    }
+}
+
 /// SAD between the block of `cur` at (`x`, `y`) and the block of `reference`
 /// displaced by (`dx`, `dy`); samples outside `reference` repeat its border.
 fn block_sad(cur: &Lowres, reference: &[u8], x: usize, y: usize, dx: i32, dy: i32) -> u32 {
     let (w, h) = (cur.width as i32, cur.height as i32);
     let (rx, ry) = (x as i32 + dx, y as i32 + dy);
     let inside = rx >= 0 && ry >= 0 && rx + BLOCK as i32 <= w && ry + BLOCK as i32 <= h;
+    #[cfg(target_arch = "x86_64")]
+    if inside {
+        return sad_8x8(
+            &cur.data[y * cur.width + x..],
+            &reference[ry as usize * cur.width + rx as usize..],
+            cur.width,
+        );
+    }
     let mut sad = 0u32;
     for r in 0..BLOCK {
         let a = &cur.data[(y + r) * cur.width + x..][..BLOCK];

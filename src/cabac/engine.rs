@@ -68,14 +68,10 @@ pub(crate) static TRANS_IDX_LPS: [u8; 64] = [
     33,33,34,34,35,35,35,36,36,36,37,37,37,38,38,63,
 ];
 
-/// Number of renorm bits for a given LPS range value.
-/// Index is lps>>3 (0..31). Values from x265/openHEVC renorm table.
-/// A single CABAC context model: probability state index + MPS value.
+/// The low bit is the MPS value, the next six are the CABAC state index.
+/// Appending a bin gives an eight-bit index into both lookups below.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CtxModel {
-    pub(crate) p_state_idx: u8,
-    pub(crate) val_mps: u8,
-}
+pub(crate) struct CtxModel(u8);
 
 // Fractional bit estimates for the 64 CABAC probability states. These use the
 // average LPS probability represented by RANGE_TAB_LPS over the four range
@@ -105,16 +101,62 @@ static EST_BITS_LPS: [f32; 64] = [
     5.224097, 5.301123, 5.335_76, 5.409426, 5.502581, 5.585541, 5.665_52, 7.530762,
 ];
 
+// Index both tables by (packed context << 1) | bin.
+static EST_BITS_BY_BIN: [f32; 256] = {
+    let mut bits = [0.0; 256];
+    let mut state = 0;
+    while state < 64 {
+        bits[4 * state] = EST_BITS_MPS[state];
+        bits[4 * state + 1] = EST_BITS_LPS[state];
+        bits[4 * state + 2] = EST_BITS_LPS[state];
+        bits[4 * state + 3] = EST_BITS_MPS[state];
+        state += 1;
+    }
+    bits
+};
+
+// An LPS flips the MPS only at state 0.
+static NEXT_STATE: [CtxModel; 256] = {
+    let mut next = [CtxModel(0); 256];
+    let mut index = 0;
+    while index < next.len() {
+        let state = index >> 2;
+        let mps = ((index >> 1) & 1) as u8;
+        let bin = (index & 1) as u8;
+        next[index] = if bin == mps {
+            CtxModel::new(TRANS_IDX_MPS[state], mps)
+        } else {
+            CtxModel::new(TRANS_IDX_LPS[state], mps ^ (state == 0) as u8)
+        };
+        index += 1;
+    }
+    next
+};
+
 impl CtxModel {
+    const fn new(state: u8, mps: u8) -> Self {
+        Self((state << 1) | mps)
+    }
+
+    #[inline]
+    pub(crate) fn p_state_idx(self) -> u8 {
+        self.0 >> 1
+    }
+
+    #[inline]
+    pub(crate) fn val_mps(self) -> u8 {
+        self.0 & 1
+    }
+
+    #[inline]
+    fn bin_index(self, bin: u8) -> usize {
+        usize::from((self.0 << 1) | (bin & 1))
+    }
+
     /// Frozen-context fractional bit estimate used by winner-only RDOQ.
     #[inline]
     pub(crate) fn estimated_bits(self, bin: u8) -> f32 {
-        let state = self.p_state_idx as usize;
-        if (bin ^ self.val_mps) & 1 == 0 {
-            EST_BITS_MPS[state]
-        } else {
-            EST_BITS_LPS[state]
-        }
+        EST_BITS_BY_BIN[self.bin_index(bin)]
     }
 
     /// Apply the exact CABAC probability-state transition without calculating
@@ -122,15 +164,7 @@ impl CtxModel {
     /// contexts produced by already-selected syntax.
     #[inline]
     pub(crate) fn update(&mut self, bin: u8) {
-        let state = self.p_state_idx as usize;
-        if (bin ^ self.val_mps) & 1 == 0 {
-            self.p_state_idx = TRANS_IDX_MPS[state];
-        } else {
-            if self.p_state_idx == 0 {
-                self.val_mps ^= 1;
-            }
-            self.p_state_idx = TRANS_IDX_LPS[state];
-        }
+        *self = NEXT_STATE[self.bin_index(bin)];
     }
 
     /// Fractional CABAC bit cost plus the same probability-state transition as
@@ -153,25 +187,16 @@ impl CtxModel {
         let qpc = (qp as i32).clamp(0, 51);
         let pre = (((m * qpc) >> 4) + n).clamp(1, 126);
         if pre >= 64 {
-            CtxModel {
-                p_state_idx: (pre - 64) as u8,
-                val_mps: 1,
-            }
+            Self::new((pre - 64) as u8, 1)
         } else {
-            CtxModel {
-                p_state_idx: (63 - pre) as u8,
-                val_mps: 0,
-            }
+            Self::new((63 - pre) as u8, 0)
         }
     }
 
     /// Test-only constructor with an explicit probability state and MPS value.
     #[cfg(test)]
     pub(crate) fn fixed(p: u8, m: u8) -> Self {
-        CtxModel {
-            p_state_idx: p,
-            val_mps: m,
-        }
+        Self::new(p, m)
     }
 }
 
@@ -179,10 +204,15 @@ pub(crate) trait CabacWriter {
     /// The sink writes the picture: it alone may advance slice-persistent
     /// state outside the context set (the palette predictor).
     const COMMIT: bool = false;
+
     /// The sink codes a CU that may end up in the bitstream, so the CU gets
     /// the complete search (TU-split alternative, full chroma RD) rather than
     /// the reduced one that only has to rank a CU-split trial.
     const FULL_SEARCH: bool = Self::COMMIT;
+
+    /// Bypass bins all cost one bit. Sinks that ignore their values can
+    /// skip forming the codewords and count the bins instead.
+    const COUNT_BYPASS_ONLY: bool = false;
 
     /// Everything needed to undo a stretch of coding on this sink.
     type Snapshot: Copy;
@@ -218,6 +248,7 @@ impl CabacEstimator {
 }
 
 impl CabacWriter for CabacEstimator {
+    const COUNT_BYPASS_ONLY: bool = true;
     type Snapshot = f32;
 
     #[inline]
@@ -282,8 +313,8 @@ impl CabacWriter for CabacTracer {
     fn encode_bin(&mut self, bin_val: u8, ctx: &mut CtxModel) {
         self.trace.push(
             bin_trace::REGULAR
-                | (u16::from(ctx.p_state_idx) << 2)
-                | (u16::from(ctx.val_mps) << 8)
+                | (u16::from(ctx.p_state_idx()) << 2)
+                | (u16::from(ctx.val_mps()) << 8)
                 | (u16::from(bin_val) << 9),
         );
         self.bits += ctx.estimate_and_update(bin_val);
@@ -321,6 +352,7 @@ impl CabacWriter for CabacTracer {
 pub(crate) struct CabacContextUpdater;
 
 impl CabacWriter for CabacContextUpdater {
+    const COUNT_BYPASS_ONLY: bool = true;
     type Snapshot = ();
 
     #[inline]
@@ -419,10 +451,7 @@ impl CabacEncoder {
     /// a bin trace.
     #[inline]
     pub(crate) fn encode_bin_with_state(&mut self, bin_val: u8, p_state_idx: u8, val_mps: u8) {
-        let mut model = CtxModel {
-            p_state_idx,
-            val_mps,
-        };
+        let mut model = CtxModel::new(p_state_idx, val_mps);
         self.encode_bin(bin_val, &mut model);
     }
 
@@ -509,28 +538,21 @@ impl CabacEncoder {
         if let Some(trace) = &mut self.trace {
             trace.push(
                 bin_trace::REGULAR
-                    | (u16::from(ctx.p_state_idx) << 2)
-                    | (u16::from(ctx.val_mps) << 8)
+                    | (u16::from(ctx.p_state_idx()) << 2)
+                    | (u16::from(ctx.val_mps()) << 8)
                     | (u16::from(bin_val) << 9),
             );
         }
         self.bits += ctx.estimated_bits(bin_val);
-        let state = ctx.p_state_idx as usize;
+        let state = ctx.p_state_idx() as usize;
         let lps = RANGE_TAB_LPS[state][(self.m_range >> 6) as usize & 3] as u32;
         self.m_range -= lps;
 
-        if (bin_val ^ ctx.val_mps) & 1 == 0 {
-            // MPS
-            ctx.p_state_idx = TRANS_IDX_MPS[state];
-        } else {
-            // LPS
+        if (bin_val ^ ctx.val_mps()) & 1 != 0 {
             self.low += self.m_range;
             self.m_range = lps;
-            if ctx.p_state_idx == 0 {
-                ctx.val_mps ^= 1;
-            }
-            ctx.p_state_idx = TRANS_IDX_LPS[state];
         }
+        ctx.update(bin_val);
         self.renorm();
     }
 
@@ -678,8 +700,8 @@ mod tests {
     #[test]
     fn ctx_model_init_valid() {
         let ctx = CtxModel::init(111, 26);
-        assert!(ctx.p_state_idx < 64);
-        assert!(ctx.val_mps <= 1);
+        assert!(ctx.p_state_idx() < 64);
+        assert!(ctx.val_mps() <= 1);
     }
 
     #[test]
@@ -707,18 +729,35 @@ mod tests {
 
     #[test]
     fn fractional_estimator_matches_context_transitions() {
-        let bins = [0u8, 0, 1, 0, 1, 1, 0, 0, 1];
-        let mut real_ctx = CtxModel::fixed(20, 0);
-        let mut estimated_ctx = real_ctx;
-        let mut enc = CabacEncoder::new();
-        let mut est = CabacEstimator::default();
-        for bin in bins {
-            enc.encode_bin(bin, &mut real_ctx);
-            est.encode_bin(bin, &mut estimated_ctx);
+        for state in 0..64 {
+            for mps in [0, 1] {
+                for bin in [0, 1] {
+                    let mut real_ctx = CtxModel::fixed(state, mps);
+                    let mut estimated_ctx = real_ctx;
+                    let mut enc = CabacEncoder::new();
+                    let mut est = CabacEstimator::default();
+                    enc.encode_bin(bin, &mut real_ctx);
+                    est.encode_bin(bin, &mut estimated_ctx);
+                    assert_eq!(real_ctx.p_state_idx(), estimated_ctx.p_state_idx());
+                    assert_eq!(real_ctx.val_mps(), estimated_ctx.val_mps());
+                    assert_eq!(est.bits(), enc.coded_bits());
+
+                    let state = usize::from(state);
+                    let (cost, next, next_mps) = if bin == mps {
+                        (EST_BITS_MPS[state], TRANS_IDX_MPS[state], mps)
+                    } else {
+                        (
+                            EST_BITS_LPS[state],
+                            TRANS_IDX_LPS[state],
+                            if state == 0 { bin } else { mps },
+                        )
+                    };
+                    assert_eq!(est.bits(), cost);
+                    assert_eq!(estimated_ctx.p_state_idx(), next);
+                    assert_eq!(estimated_ctx.val_mps(), next_mps);
+                }
+            }
         }
-        assert_eq!(real_ctx.p_state_idx, estimated_ctx.p_state_idx);
-        assert_eq!(real_ctx.val_mps, estimated_ctx.val_mps);
-        assert!(est.bits().is_finite() && est.bits() > 0.0);
     }
 
     #[test]
@@ -732,8 +771,8 @@ mod tests {
             est.encode_bin(bin, &mut estimated_ctx);
             updater.encode_bin(bin, &mut updated_ctx);
         }
-        assert_eq!(estimated_ctx.p_state_idx, updated_ctx.p_state_idx);
-        assert_eq!(estimated_ctx.val_mps, updated_ctx.val_mps);
+        assert_eq!(estimated_ctx.p_state_idx(), updated_ctx.p_state_idx());
+        assert_eq!(estimated_ctx.val_mps(), updated_ctx.val_mps());
     }
 
     #[test]

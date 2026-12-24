@@ -44,5 +44,5 @@ pub(crate) use deblock::{
 pub(crate) use dequant::{dequantize_neon, dequantize_scaled_neon};
 pub(crate) use motion::{bi_average_neon, interpolate_neon, sad_neon};
 pub(crate) use satd::satd_neon;
-pub(crate) use transform::{fwd_transform_neon, inv_transform_neon};
+pub(crate) use transform::{fwd_transform_neon, inv_transform_neon, prepare_rdoq_neon};
 pub(crate) use weighted_sse::weighted_sse_neon;

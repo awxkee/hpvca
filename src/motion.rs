@@ -608,9 +608,15 @@ fn interpolate<const N: usize>(
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         if std::is_x86_feature_detected!("sse4.1") {
-            // SAFETY: as above, and SSE4.1 was just detected.
+            let filter = if w.is_multiple_of(16) && std::is_x86_feature_detected!("avx2") {
+                crate::avx::interpolate_avx2
+            } else {
+                crate::avx::interpolate_sse41
+            };
+            // SAFETY: each implementation has the required ISA and the
+            // AVX2 variant is used only for full 16-sample groups.
             unsafe {
-                crate::avx::interpolate_sse41(
+                filter(
                     window,
                     stride,
                     horizontal,
@@ -853,6 +859,12 @@ pub(crate) fn bi_average(a: &[u16], b: &[u16], bit_depth: u8, out: &mut [u16]) {
             return;
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if out.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the three lengths agree and AVX2 was detected.
+            unsafe { crate::avx::bi_average_avx2(a, b, bit_depth, out) };
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         if std::is_x86_feature_detected!("sse4.1") {
             // SAFETY: as above, and SSE4.1 was just detected.
             unsafe { crate::avx::bi_average_sse41(a, b, bit_depth, out) };
@@ -889,6 +901,11 @@ fn sad(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, w: usize, h: usiz
         {
             // SAFETY: 8 divides `w` and both runs hold the block (asserted).
             return unsafe { crate::neon::sad_neon(a, a_stride, b, b_stride, w, h) };
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if w.is_multiple_of(16) && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected and both runs cover the block.
+            return unsafe { crate::avx::sad_avx2(a, a_stride, b, b_stride, w, h) };
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         if std::is_x86_feature_detected!("sse4.1") {
@@ -929,17 +946,57 @@ pub(crate) fn rect_sad(a: &[u16], b: &[u16], w: usize, h: usize) -> u32 {
 /// sample is (`x`, `y`); samples outside the plane repeat its border.
 fn sad_at(plane: RefPlane<'_>, src: &[u16], x: isize, y: isize, w: usize, h: usize) -> u32 {
     let (pw, ph) = (plane.width as isize, plane.height as isize);
-    if x >= 0 && y >= 0 && x + w as isize <= pw && y + h as isize <= ph {
-        let start = y as usize * plane.width + x as usize;
-        return sad(src, w, &plane.data[start..], plane.width, w, h);
+    if x >= 0 && x + w as isize <= pw {
+        if y >= 0 && y + h as isize <= ph {
+            let start = y as usize * plane.width + x as usize;
+            return sad(src, w, &plane.data[start..], plane.width, w, h);
+        }
+        // The columns are in bounds. Compare each repeated border row with
+        // a zero reference stride, so these bands can also use SIMD SAD.
+        let top = (-y).clamp(0, h as isize) as usize;
+        let end = (ph - y).clamp(0, h as isize) as usize;
+        let x = x as usize;
+        let mut total = 0;
+        if top > 0 {
+            total += sad(src, w, &plane.data[x..], 0, w, top);
+        }
+        if end > top {
+            let start = (y + top as isize) as usize * plane.width + x;
+            total += sad(
+                &src[top * w..],
+                w,
+                &plane.data[start..],
+                plane.width,
+                w,
+                end - top,
+            );
+        }
+        if end < h {
+            let start = (plane.height - 1) * plane.width + x;
+            total += sad(&src[end * w..], w, &plane.data[start..], 0, w, h - end);
+        }
+        return total;
     }
+
+    // Each row has a contiguous span within the reference and up to two
+    // constant border spans. Work on slices so the inner sums can vectorize.
+    let left = (-x).clamp(0, w as isize) as usize;
+    let end = (pw - x).clamp(0, w as isize) as usize;
+    let start = x.clamp(0, pw - 1) as usize;
+    let border_sad = |line: &[u16], sample: u16| -> u32 {
+        line.iter().map(|&p| u32::from(p.abs_diff(sample))).sum()
+    };
     let mut total = 0;
     for (r, line) in src.chunks_exact(w).take(h).enumerate() {
         let row = (y + r as isize).clamp(0, ph - 1) as usize * plane.width;
-        for (c, &p) in line.iter().enumerate() {
-            let q = plane.data[row + (x + c as isize).clamp(0, pw - 1) as usize];
-            total += u32::from(p.abs_diff(q));
-        }
+        let reference = &plane.data[row..row + plane.width];
+        total += border_sad(&line[..left], reference[0]);
+        total += line[left..end]
+            .iter()
+            .zip(&reference[start..start + end - left])
+            .map(|(&p, &q)| u32::from(p.abs_diff(q)))
+            .sum::<u32>();
+        total += border_sad(&line[end..], reference[plane.width - 1]);
     }
     total
 }
@@ -1448,6 +1505,38 @@ mod tests {
         // The largest possible sum: 64×64 samples 4095 apart.
         let (lo, hi) = (vec![0u16; 4096], vec![4095u16; 4096]);
         assert_eq!(sad(&lo, 64, &hi, 64, 64, 64), 4096 * 4095);
+    }
+
+    #[test]
+    fn whole_sample_search_sad_repeats_reference_borders() {
+        let (pw, ph) = (19isize, 13isize);
+        let data = noise_plane(pw as usize, ph as usize, 12, 1);
+        let plane = RefPlane {
+            data: &data,
+            width: pw as usize,
+            height: ph as usize,
+        };
+        for (w, h) in [(4, 8), (8, 4), (16, 8), (32, 16)] {
+            let src = noise_plane(w, h, 12, 2);
+            for y in [-(h as isize), -1, 0, ph - 1, ph] {
+                for x in [-(w as isize), -1, 0, pw - 1, pw] {
+                    let expected = src
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| {
+                            let rx = (x + (i % w) as isize).clamp(0, pw - 1);
+                            let ry = (y + (i / w) as isize).clamp(0, ph - 1);
+                            u32::from(p.abs_diff(data[(ry * pw + rx) as usize]))
+                        })
+                        .sum();
+                    assert_eq!(
+                        sad_at(plane, &src, x, y, w, h),
+                        expected,
+                        "{w}x{h} at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

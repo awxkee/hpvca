@@ -1943,6 +1943,7 @@ fn code_one_ctu(
     if let Some(inter_ctx) = inter_ctx_at(inter, &*tree.bv_map, tree.mode_stride, lu_row0, lu_col0)
         && !lossless
         && node_fit(strides, lu_row0, lu_col0, 64) == NodeFit::Inside
+        && !inter_ctx.search_despite_skip(lu_row0, lu_col0, 64)
     {
         // The whole CTU as one skipped 64×64 CU, when a merge candidate
         // predicts it so well that none of its four 32×32 quadrants would
@@ -1989,6 +1990,7 @@ fn code_one_ctu(
                     .all(|(dy, dx)| {
                         let geo =
                             cu_geometry(strides, mode_stride, lu_row0 + dy * 32, lu_col0 + dx * 32);
+                        let (tbs, count) = inter_tbs(&geo, &par, strides, false);
                         !inter_quantize(
                             &src,
                             &geo,
@@ -2000,6 +2002,7 @@ fn code_one_ctu(
                             lu_col0,
                             64,
                             true,
+                            &tbs[..count],
                         )
                     });
             if residual_free {
@@ -2007,7 +2010,6 @@ fn code_one_ctu(
                 break;
             }
         }
-        let skipped = skipped.filter(|_| !inter_ctx.search_despite_skip(lu_row0, lu_col0, 64));
         if let Some(idx) = skipped {
             // split_cu_flag = 0, cu_skip_flag = 1, merge_idx; the prediction
             // of that candidate is still in the scratch.
@@ -2044,6 +2046,7 @@ fn code_one_ctu(
                 CuMotion {
                     first: entry,
                     second: None,
+                    cbf: None,
                 },
             );
             // A non-intra neighbor contributes INTRA_DC to the MPM list.
@@ -2295,6 +2298,8 @@ pub(crate) struct Shortcuts {
     /// CUs of 16×16 and more are also tried as two prediction units
     /// (PART_2NxN and PART_Nx2N).
     pub(crate) two_units: bool,
+    /// A CU's residual is also tried as four transform units.
+    pub(crate) transform_split: bool,
 }
 
 #[cfg(feature = "video")]
@@ -2315,6 +2320,7 @@ impl Shortcuts {
         plain_sign_hiding: true,
         skip_search_from: None,
         two_units: false,
+        transform_split: false,
     };
 
     /// Every trial that has measured as worth its time.
@@ -2325,6 +2331,7 @@ impl Shortcuts {
         plain_sign_hiding: false,
         skip_search_from: Some(SKIP_SEARCH_FROM),
         two_units: true,
+        transform_split: true,
     };
 }
 
@@ -2468,16 +2475,26 @@ fn mark_inter_edges(
 ) {
     let (gy0, gx0, side) = (row / 4, col / 4, size / 4);
     // The entry of the CU's own 4×4 block (gy, gx).
-    let own = |gy: usize, gx: usize| match motion.second {
-        Some((part, entry)) => {
-            let (r, c, ..) = part.unit(row, col, size, 1);
-            if gy * 4 >= r && gx * 4 >= c {
-                entry
-            } else {
-                motion.first
+    let own = |gy: usize, gx: usize| {
+        let entry = match motion.second {
+            Some((part, entry)) => {
+                let (r, c, ..) = part.unit(row, col, size, 1);
+                if gy * 4 >= r && gx * 4 >= c {
+                    entry
+                } else {
+                    motion.first
+                }
             }
+            None => motion.first,
+        };
+        match motion.cbf {
+            Some(cbf) => {
+                let quadrant =
+                    2 * usize::from(gy - gy0 >= side / 2) + usize::from(gx - gx0 >= side / 2);
+                (entry & !1) | i64::from(cbf[quadrant])
+            }
+            None => entry,
         }
-        None => motion.first,
     };
     for gy in gy0..gy0 + side {
         edge_v[gy * stride + gx0..gy * stride + gx0 + side].fill(0);
@@ -2502,7 +2519,21 @@ fn mark_inter_edges(
     let apart = |a: crate::ibc::FieldEntry, b: crate::ibc::FieldEntry| {
         crate::motion::boundary_strength(a & !1, b & !1)
     };
-    if let Some((part, second)) = motion.second
+    if motion.cbf.is_some() {
+        // Four transform units: both centre lines are transform edges, at
+        // full strength rules, where they lie on the 8×8 grid.
+        if size >= 16 {
+            let half = side / 2;
+            for gy in gy0..gy0 + side {
+                edge_v[gy * stride + gx0 + half] =
+                    crate::motion::boundary_strength(own(gy, gx0 + half), own(gy, gx0 + half - 1));
+            }
+            for gx in gx0..gx0 + side {
+                edge_h[(gy0 + half) * stride + gx] =
+                    crate::motion::boundary_strength(own(gy0 + half, gx), own(gy0 + half - 1, gx));
+            }
+        }
+    } else if let Some((part, second)) = motion.second
         && size >= 16
     {
         let strength = apart(second, motion.first);
@@ -2709,9 +2740,8 @@ impl InterCtx<'_> {
     }
 }
 
-/// Most transform blocks an inter CU has: luma, then Cb's and Cr's (two each
-/// in 4:2:2).
-const INTER_TBS: usize = 5;
+/// Maximum number of inter transform blocks: four per component.
+const INTER_TBS: usize = 12;
 
 /// One transform block of an inter CU: its component (0 luma, 1 Cb, 2 Cr),
 /// position in that component's plane, and size.
@@ -2721,36 +2751,76 @@ struct InterTb {
     row: usize,
     col: usize,
     n: usize,
+    offset: usize,
 }
 
-/// The transform blocks of the inter CU at `geo`, in coding order, and how
-/// many there are. `max_transform_hierarchy_depth_inter` is 0 and the CU is
-/// at most 32×32, so the transform tree is a single unit.
+impl InterTb {
+    fn samples(&self) -> std::ops::Range<usize> {
+        self.offset..self.offset + self.n * self.n
+    }
+}
+
+/// The transform blocks of the inter CU at `geo`, grouped by component.
+/// Pack their samples in the same order in both scratch buffers.
 fn inter_tbs(
     geo: &CuGeometry,
     par: &CuParams,
     strides: PlaneStrides,
+    split: bool,
 ) -> ([InterTb; INTER_TBS], usize) {
     let mut tbs = [InterTb::default(); INTER_TBS];
-    tbs[0] = InterTb {
-        comp: 0,
-        row: geo.lu_row,
-        col: geo.lu_col,
-        n: par.lu,
+    let mut count = 0;
+    let mut offset = 0;
+    let mut push = |comp, row, col, n| {
+        tbs[count] = InterTb {
+            comp,
+            row,
+            col,
+            n,
+            offset,
+        };
+        count += 1;
+        offset += n * n;
     };
-    let mut count = 1;
+    if split {
+        // Four luma blocks in z-order; then, in 4:2:0, Cb's and Cr's: one
+        // per luma block, or for an 8×8 CU, whose chroma cannot split, the
+        // one 4×4 block each.
+        let half = par.lu / 2;
+        const QUADRANTS: [(usize, usize); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
+        for (dy, dx) in QUADRANTS {
+            push(0, geo.lu_row + dy * half, geo.lu_col + dx * half, half);
+        }
+        if par.chroma.is_monochrome() {
+            return (tbs, count);
+        }
+        debug_assert!(strides.sub_w == 2 && strides.sub_h == 2);
+        if par.lu == 8 {
+            for comp in 1..=2 {
+                push(comp, geo.ch_row, geo.ch_col, 4);
+            }
+            return (tbs, count);
+        }
+        let quarter = par.lu / 4;
+        for comp in 1..=2 {
+            for (dy, dx) in QUADRANTS {
+                push(
+                    comp,
+                    geo.ch_row + dy * quarter,
+                    geo.ch_col + dx * quarter,
+                    quarter,
+                );
+            }
+        }
+        return (tbs, count);
+    }
+    push(0, geo.lu_row, geo.lu_col, par.lu);
     if !par.chroma.is_monochrome() {
         let n = par.lu / strides.sub_w;
         let stacked = (par.lu / strides.sub_h) / n;
         for comp in 1..=2 {
             for t in 0..stacked {
-                tbs[count] = InterTb {
-                    comp,
-                    row: geo.ch_row + t * n,
-                    col: geo.ch_col,
-                    n,
-                };
-                count += 1;
+                push(comp, geo.ch_row + t * n, geo.ch_col, n);
             }
         }
     }
@@ -3074,19 +3144,22 @@ fn inter_quantize(
     pred_col: usize,
     pred_size: usize,
     check_only: bool,
+    tbs: &[InterTb],
 ) -> bool {
     let s = scratch;
     if !check_only {
-        s.inter_zz.resize(INTER_TBS * 1024, 0);
-        s.inter_rec.resize(INTER_TBS * 1024, 0);
+        let len = tbs.last().expect("at least one luma block").samples().end;
+        if len > s.inter_rec.len() {
+            s.inter_zz.resize(len, 0);
+            s.inter_rec.resize(len, 0);
+        }
     }
     let bit_depth = par.bit_depth;
     let luma_qp = par.qp + bit_depth.qp_bd_offset();
     let chroma_qp = chroma_qp_for(par.qp, par.chroma, par.cqo) + bit_depth.qp_bd_offset();
     let chroma_lambda = par.lambda * chroma_lambda_scale(par.qp, par.chroma, par.cqo);
-    let (tbs, count) = inter_tbs(geo, par, strides);
     let mut any = false;
-    for (i, tb) in tbs[..count].iter().enumerate() {
+    for (i, tb) in tbs.iter().enumerate() {
         let n = tb.n;
         let len = n * n;
         let is_luma = tb.comp == 0;
@@ -3095,7 +3168,7 @@ fn inter_quantize(
         ) {
             if !check_only {
                 s.inter_nz[i] = false;
-                s.inter_rec[i * 1024..i * 1024 + len].copy_from_slice(&s.pred[..len]);
+                s.inter_rec[tb.samples()].copy_from_slice(&s.pred[..len]);
             }
             continue;
         }
@@ -3117,39 +3190,30 @@ fn inter_quantize(
             scaling,
             transform_skip: false,
         };
-        if is_luma {
-            crate::hevc_transform::rdoq_luma_with_sign_hiding_into(
-                &rdoq_tb,
-                ctx,
-                &mut s.levels,
-                &mut s.rdoq,
-            );
-        } else {
-            crate::hevc_transform::rdoq_chroma_with_sign_hiding_into(
-                &rdoq_tb,
-                ctx,
-                &mut s.levels,
-                &mut s.rdoq,
-            );
-        }
+        let nonzero = crate::hevc_transform::rdoq_inter(
+            &rdoq_tb,
+            is_luma,
+            ctx,
+            &mut s.levels,
+            &mut s.rdoq,
+            check_only,
+        );
         if check_only {
-            if s.levels[..len].iter().any(|&level| level != 0) {
+            if nonzero {
                 return true;
             }
             continue;
         }
-        let zz = &mut s.inter_zz[i * 1024..i * 1024 + len];
-        let mut nonzero = false;
-        for (dst, &(sr, sc)) in zz.iter_mut().zip(scan) {
-            *dst = s.levels[sr * n + sc];
-            nonzero |= *dst != 0;
-        }
         s.inter_nz[i] = nonzero;
         any |= nonzero;
-        let rec = &mut s.inter_rec[i * 1024..i * 1024 + len];
+        let rec = &mut s.inter_rec[tb.samples()];
         if !nonzero {
             rec.copy_from_slice(&s.pred[..len]);
             continue;
+        }
+        let zz = &mut s.inter_zz[tb.samples()];
+        for (dst, &(sr, sc)) in zz.iter_mut().zip(scan) {
+            *dst = s.levels[sr * n + sc];
         }
         crate::hevc_transform::run_dequantize(
             s.dequantize,
@@ -3215,15 +3279,18 @@ fn store_inter_recon(
     tbs: &[InterTb],
     scratch: &CompressionContext,
 ) {
-    for (i, tb) in tbs.iter().enumerate() {
+    for tb in tbs {
         let (plane, stride) = match tb.comp {
             0 => (&mut *rec.y, geo.yw_stride),
             1 => (&mut *rec.cb, geo.cw_stride),
             _ => (&mut *rec.cr, geo.cw_stride),
         };
-        for r in 0..tb.n {
+        for (r, samples) in scratch.inter_rec[tb.samples()]
+            .chunks_exact(tb.n)
+            .enumerate()
+        {
             let at = (tb.row + r) * stride + tb.col;
-            plane[at..at + tb.n].copy_from_slice(&scratch.inter_rec[i * 1024 + r * tb.n..][..tb.n]);
+            plane[at..at + tb.n].copy_from_slice(samples);
         }
     }
 }
@@ -3309,6 +3376,9 @@ struct CuMotion {
     first: crate::ibc::FieldEntry,
     /// The second unit's, with how the CU divides.
     second: Option<(PartMode, crate::ibc::FieldEntry)>,
+    /// With four transform units: whether each (in z-order) has luma
+    /// coefficients, which then stands in place of the entries' own flag.
+    cbf: Option<[bool; 4]>,
 }
 
 impl CuMotion {
@@ -3332,6 +3402,20 @@ impl CuMotion {
                 bv_map[base..base + w / 4].fill(entry);
             }
         }
+        if let Some(cbf) = self.cbf {
+            let half = size / 8;
+            for (quadrant, flag) in cbf.into_iter().enumerate() {
+                let (qr, qc) = (
+                    row / 4 + (quadrant / 2) * half,
+                    col / 4 + (quadrant % 2) * half,
+                );
+                for br in 0..half {
+                    for entry in &mut bv_map[(qr + br) * stride + qc..][..half] {
+                        *entry = (*entry & !1) | i64::from(flag);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3351,6 +3435,9 @@ struct InterChoice {
     part: PartMode,
     /// The second prediction unit, unless `part` is [`PartMode::Whole`].
     second: PuPart,
+    /// `split_transform_flag`: the residual is coded as four transform
+    /// units instead of one.
+    tu_split: bool,
 }
 
 impl InterChoice {
@@ -3363,6 +3450,7 @@ impl InterChoice {
             mvd: [(0, 0); 2],
             part: PartMode::Whole,
             second: PuPart::NONE,
+            tu_split: false,
         }
     }
 
@@ -3435,7 +3523,8 @@ fn write_inter_syntax<W: CabacWriter>(
             enc.encode_bin(0, &mut ctx.part_mode[1]);
         }
     }
-    let depth = 6 - tbs[0].n.trailing_zeros() as usize;
+    let cu_size = tbs[0].n << usize::from(choice.tu_split);
+    let depth = 6 - cu_size.trailing_zeros() as usize;
     let (units, count) = choice.units();
     for unit in &units[..count] {
         if unit.merge {
@@ -3476,9 +3565,76 @@ fn write_inter_syntax<W: CabacWriter>(
     // makes it explicit, cbf_cb (both halves in 4:2:2), then cbf_cr.
     if ctx.inter_transform_flag {
         enc.encode_bin(
-            0,
-            &mut ctx.split_transform_flag[split_transform_context(tbs[0].n)],
+            u8::from(choice.tu_split),
+            &mut ctx.split_transform_flag[split_transform_context(cu_size)],
         );
+    }
+    let residual = |enc: &mut W, ctx: &mut ContextSet, i: usize| {
+        let tb = &tbs[i];
+        encode_residual(
+            enc,
+            ctx,
+            &zz[tb.samples()],
+            tb.n.trailing_zeros(),
+            tb.comp == 0,
+            0,
+            true,
+        );
+    };
+    if choice.tu_split {
+        // Four transform units (4:2:0 or monochrome). Each has its own
+        // chroma blocks, flagged again at depth 1 under a set depth-0 flag —
+        // except in an 8×8 CU, whose 4×4 chroma blocks stay whole: they
+        // answer to the depth-0 flags and follow the fourth luma block.
+        let has_chroma = tbs.len() > 4;
+        let own_chroma = tbs.len() == 12;
+        let (cb_root, cr_root) = match (has_chroma, own_chroma) {
+            (false, _) => (false, false),
+            (true, true) => (nz[4..8].contains(&true), nz[8..12].contains(&true)),
+            (true, false) => (nz[4], nz[5]),
+        };
+        if has_chroma {
+            encode_cbf_chroma(enc, ctx, cb_root, 0);
+            encode_cbf_chroma(enc, ctx, cr_root, 0);
+        }
+        for i in 0..4 {
+            let (cb, cr) = if own_chroma {
+                (nz[4 + i], nz[8 + i])
+            } else {
+                (cb_root, cr_root)
+            };
+            if own_chroma {
+                if cb_root {
+                    encode_cbf_chroma(enc, ctx, cb, 1);
+                }
+                if cr_root {
+                    encode_cbf_chroma(enc, ctx, cr, 1);
+                }
+            }
+            encode_cbf_luma(enc, ctx, nz[i], 1);
+            if nz[i] || cb || cr {
+                encode_cu_qp_delta_if_needed(enc, ctx, aq, true, cb || cr);
+            }
+            if nz[i] {
+                residual(enc, ctx, i);
+            }
+            if own_chroma {
+                if cb {
+                    residual(enc, ctx, 4 + i);
+                }
+                if cr {
+                    residual(enc, ctx, 8 + i);
+                }
+            } else if i == 3 {
+                if cb_root {
+                    residual(enc, ctx, 4);
+                }
+                if cr_root {
+                    residual(enc, ctx, 5);
+                }
+            }
+        }
+        return;
     }
     let mut cbf_chroma = false;
     for (i, _) in tbs.iter().enumerate().skip(1) {
@@ -3490,18 +3646,8 @@ fn write_inter_syntax<W: CabacWriter>(
         encode_cbf_luma(enc, ctx, nz[0], 0);
     }
     encode_cu_qp_delta_if_needed(enc, ctx, aq, true, cbf_chroma);
-    for (i, tb) in tbs.iter().enumerate() {
-        if nz[i] {
-            encode_residual(
-                enc,
-                ctx,
-                &zz[i * 1024..i * 1024 + tb.n * tb.n],
-                tb.n.trailing_zeros(),
-                tb.comp == 0,
-                0,
-                true,
-            );
-        }
+    for (i, _) in tbs.iter().enumerate().filter(|&(i, _)| nz[i]) {
+        residual(enc, ctx, i);
     }
 }
 
@@ -3576,6 +3722,9 @@ struct InterTrial {
     /// survives quantization: it is skipped, and neither a motion search nor
     /// intra prediction is worth trying.
     residual_free: bool,
+    /// The buffers used by `commit_inter` still hold this trial's skip
+    /// prediction or its quantized residual and reconstruction.
+    prepared: bool,
 }
 
 /// Bits [`write_inter_syntax`] spends on `choice` from the current contexts.
@@ -3639,15 +3788,94 @@ fn decide_inter(
     scratch: &mut CompressionContext,
 ) -> InterTrial {
     let mut best = decide_inter_whole(ctx, yuv, src, rec, geo, par, strides, inter, aq, scratch);
-    // Two prediction units, where one did not do: a CU that keeps a
-    // residual may hold two motions.
-    if !inter.shortcuts.two_units
-        || par.lu < 16
-        || best.residual_free
-        || best.choice.kind == InterKind::Skip
-    {
+    if best.residual_free || best.choice.kind == InterKind::Skip {
         return best;
     }
+    let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
+    // Two prediction units, where one did not do: a CU that keeps a
+    // residual may hold two motions.
+    if inter.shortcuts.two_units && size >= 16 {
+        best = decide_inter_two(
+            ctx, yuv, src, rec, geo, par, strides, inter, aq, scratch, best,
+        );
+    }
+    // And its residual may be better off as four transform units than one.
+    let formats = par.chroma.is_monochrome() || (strides.sub_w == 2 && strides.sub_h == 2);
+    if inter.shortcuts.transform_split && formats {
+        let mut choice = best.choice;
+        choice.tu_split = true;
+        let (tbs, count) = inter_tbs(geo, par, strides, true);
+        let tbs = &tbs[..count];
+        predict_inter_units(
+            inter.pics,
+            row,
+            col,
+            size,
+            choice.part,
+            [choice.pu, choice.second.pu],
+            strides,
+            par.bit_depth.bits(),
+            scratch,
+        );
+        if best.prepared {
+            scratch.swap_inter_residuals();
+        }
+        // Splitting an 8×8 4:2:0 CU changes the luma TUs only. The two
+        // chroma TUs still use the same prediction, QP and CABAC contexts.
+        let reuse_chroma = size == 8 && tbs.len() == 6 && best.prepared;
+        let quant_tbs = if reuse_chroma { &tbs[..4] } else { tbs };
+        let mut any = inter_quantize(
+            src, geo, par, strides, ctx, scratch, row, col, size, false, quant_tbs,
+        );
+        if reuse_chroma {
+            let samples = tbs[4].offset..tbs[5].samples().end;
+            let backup = &scratch.inter_residual_backup;
+            if scratch.inter_rec.len() < samples.end {
+                scratch.inter_rec.resize(samples.end, 0);
+                scratch.inter_zz.resize(samples.end, 0);
+            }
+            scratch.inter_rec[samples.clone()].copy_from_slice(&backup.rec[samples.clone()]);
+            scratch.inter_zz[samples.clone()].copy_from_slice(&backup.zz[samples]);
+            scratch.inter_nz[4..6].copy_from_slice(&backup.nz[1..3]);
+            any |= backup.nz[1] || backup.nz[2];
+        }
+        if any {
+            store_inter_recon(rec, geo, tbs, scratch);
+            let cost = region_sse_plain(yuv, rec.y, rec.cb, rec.cr, strides, row, col, size)
+                + par.lambda
+                    * inter_bits(ctx, aq, &choice, inter.pics.b_slice(), tbs, scratch, true);
+            if cost < best.cost {
+                return InterTrial {
+                    choice,
+                    cost,
+                    residual_free: false,
+                    prepared: true,
+                };
+            }
+        }
+        if best.prepared {
+            scratch.swap_inter_residuals();
+        }
+    }
+    best
+}
+
+/// [`decide_inter`]'s trial of two prediction units against `best`, the
+/// CU as one.
+#[allow(clippy::too_many_arguments)]
+fn decide_inter_two(
+    ctx: &ContextSet,
+    yuv: &Yuv,
+    src: &CuSrcPlanes<'_>,
+    rec: &mut CuRecPlanes<'_>,
+    geo: &CuGeometry,
+    par: &CuParams,
+    strides: PlaneStrides,
+    inter: &InterCtx<'_>,
+    aq: &AqCtuState,
+    scratch: &mut CompressionContext,
+    mut best: InterTrial,
+) -> InterTrial {
     let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
     let search_lambda = par.lambda.sqrt();
     // What the single unit costs by the search's own measure, which is what
@@ -3703,9 +3931,13 @@ fn decide_inter(
             part,
             whole_cost,
             best.choice.pu,
-        ) && trial.cost < best.cost
-        {
-            best = trial;
+            best.prepared,
+        ) {
+            if trial.cost < best.cost {
+                best = trial;
+            } else if best.prepared {
+                scratch.swap_inter_residuals();
+            }
         }
     }
     best
@@ -3737,6 +3969,7 @@ fn decide_inter_units(
     part: PartMode,
     whole_cost: f32,
     seed: crate::motion::PuMotion,
+    preserve_residuals: bool,
 ) -> Option<InterTrial> {
     use crate::motion::PuMotion;
     let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
@@ -3751,6 +3984,7 @@ fn decide_inter_units(
     let mut units = [PuPart::NONE; 2];
     let mut first = None;
     let mut total = 0.0;
+    let limit = TWO_UNITS_FROM * whole_cost;
     let mut unit_src = std::mem::take(&mut scratch.unit_src);
     for (index, slot) in units.iter_mut().enumerate() {
         let rect = part.unit(row, col, size, index);
@@ -3863,12 +4097,16 @@ fn decide_inter_units(
         }
         *slot = best.1;
         total += best.0;
+        // The other unit's cost can only add to this total.
+        if total >= limit {
+            scratch.unit_src = unit_src;
+            return None;
+        }
         first = Some((rect, best.1.pu));
     }
     scratch.unit_src = unit_src;
-    // The same motion twice is the single unit over again; and two units
-    // must first predict better than one for what they cost to say.
-    if units[0].pu == units[1].pu || total >= TWO_UNITS_FROM * whole_cost {
+    // The same motion twice is the single unit over again.
+    if units[0].pu == units[1].pu {
         return None;
     }
     let choice = InterChoice {
@@ -3883,8 +4121,9 @@ fn decide_inter_units(
         mvd: units[0].mvd,
         part,
         second: units[1],
+        tu_split: false,
     };
-    let (tbs, count) = inter_tbs(geo, par, strides);
+    let (tbs, count) = inter_tbs(geo, par, strides, false);
     let tbs = &tbs[..count];
     predict_inter_units(
         pics,
@@ -3897,7 +4136,12 @@ fn decide_inter_units(
         bit_depth,
         scratch,
     );
-    let any = inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false);
+    if preserve_residuals {
+        scratch.swap_inter_residuals();
+    }
+    let any = inter_quantize(
+        src, geo, par, strides, ctx, scratch, row, col, size, false, tbs,
+    );
     if any {
         store_inter_recon(rec, geo, tbs, scratch);
     } else {
@@ -3909,6 +4153,7 @@ fn decide_inter_units(
         choice,
         cost,
         residual_free: false,
+        prepared: any,
     })
 }
 
@@ -3940,7 +4185,7 @@ fn decide_inter_whole(
     let pics = inter.pics;
     let b_slice = pics.b_slice();
     let merge = inter.merge_candidates(strides, row, col, size);
-    let (tbs, count) = inter_tbs(geo, par, strides);
+    let (tbs, count) = inter_tbs(geo, par, strides, false);
     let tbs = &tbs[..count];
     let sse = |rec: &CuRecPlanes<'_>| {
         region_sse_plain(yuv, rec.y, rec.cb, rec.cr, strides, row, col, size)
@@ -3948,6 +4193,7 @@ fn decide_inter_whole(
 
     // Skip on each distinct merge candidate.
     let mut skip = (f32::INFINITY, 0u8);
+    let mut predicted_idx = 0;
     for idx in 0..merge.len() {
         if merge[..idx].contains(&merge[idx]) {
             continue;
@@ -3955,6 +4201,7 @@ fn decide_inter_whole(
         predict_inter(
             pics, row, col, size, merge[idx], strides, bit_depth, scratch,
         );
+        predicted_idx = idx as u8;
         store_inter_prediction(rec, geo, size, strides, scratch);
         let choice = InterChoice::merged(InterKind::Skip, merge[idx], idx as u8);
         let cost =
@@ -3968,11 +4215,16 @@ fn decide_inter_whole(
         choice: InterChoice::merged(InterKind::Skip, merge_pu, skip.1),
         cost: skip.0,
         residual_free: false,
+        prepared: false,
     };
 
-    // The same candidate with a residual.
-    predict_inter(pics, row, col, size, merge_pu, strides, bit_depth, scratch);
-    if inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false) {
+    // The same candidate with a residual. Its prediction may still be in scratch.
+    if predicted_idx != skip.1 {
+        predict_inter(pics, row, col, size, merge_pu, strides, bit_depth, scratch);
+    }
+    if inter_quantize(
+        src, geo, par, strides, ctx, scratch, row, col, size, false, tbs,
+    ) {
         store_inter_recon(rec, geo, tbs, scratch);
         let choice = InterChoice {
             kind: InterKind::Merge,
@@ -3983,9 +4235,11 @@ fn decide_inter_whole(
         if cost < best.cost {
             best.choice = choice;
             best.cost = cost;
+            best.prepared = true;
         }
     } else if !inter.search_despite_skip(row, col, size) {
         best.residual_free = true;
+        best.prepared = true;
         return best;
     }
 
@@ -4000,8 +4254,17 @@ fn decide_inter_whole(
         size,
         &mut scratch.inter_src,
     );
-    scratch.inter_pred_y.resize(size * size, 0);
     let search_lambda = par.lambda.sqrt();
+    // Save the merge threshold while its luma prediction is still in scratch.
+    let search_limit = (inter.shortcuts.search_share > 0.0).then(|| {
+        let sad = crate::motion::block_sad(&scratch.inter_src, &scratch.inter_pred_y, size);
+        inter.shortcuts.search_share * sad as f32
+    });
+    // Even a perfect prediction costs at least one MVD bit per coordinate.
+    if search_limit.is_some_and(|limit| 2.0 * search_lambda >= limit) {
+        return best;
+    }
+    scratch.inter_pred_y.resize(size * size, 0);
     let mut mvp = [[(0i16, 0i16); 2]; 2];
     let mut found = [((0i16, 0i16), f32::INFINITY); 2];
     for list in 0..pics.lists() {
@@ -4066,14 +4329,8 @@ fn decide_inter_whole(
     }
     // Or the search found nothing clearly better than the merge candidate,
     // which costs no vector bits.
-    if inter.shortcuts.search_share > 0.0 {
-        predict_inter_planes(
-            pics, row, col, size, merge_pu, strides, bit_depth, scratch, false,
-        );
-        let merge_sad = crate::motion::block_sad(&scratch.inter_src, &scratch.inter_pred_y, size);
-        if search_cost >= inter.shortcuts.search_share * merge_sad as f32 {
-            return best;
-        }
+    if search_limit.is_some_and(|limit| search_cost >= limit) {
+        return best;
     }
     let mut choice = InterChoice {
         kind: InterKind::Amvp,
@@ -4083,6 +4340,7 @@ fn decide_inter_whole(
         mvd: [(0, 0); 2],
         part: PartMode::Whole,
         second: PuPart::NONE,
+        tu_split: false,
     };
     for list in 0..2 {
         if pu.pred[list] {
@@ -4091,7 +4349,12 @@ fn decide_inter_whole(
         }
     }
     predict_inter(pics, row, col, size, pu, strides, bit_depth, scratch);
-    let any = inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false);
+    if best.prepared {
+        scratch.swap_inter_residuals();
+    }
+    let any = inter_quantize(
+        src, geo, par, strides, ctx, scratch, row, col, size, false, tbs,
+    );
     if any {
         store_inter_recon(rec, geo, tbs, scratch);
     } else {
@@ -4101,6 +4364,9 @@ fn decide_inter_whole(
     if cost < best.cost {
         best.choice = choice;
         best.cost = cost;
+        best.prepared = any;
+    } else if best.prepared {
+        scratch.swap_inter_residuals();
     }
     best
 }
@@ -4120,23 +4386,30 @@ fn commit_inter<W: CabacWriter>(
     aq: &mut AqCtuState,
     scratch: &mut CompressionContext,
     mut choice: InterChoice,
+    prepared: bool,
 ) -> CuMotion {
     let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
-    let (tbs, count) = inter_tbs(geo, par, strides);
+    let (tbs, count) = inter_tbs(geo, par, strides, choice.tu_split);
     let tbs = &tbs[..count];
-    predict_inter_units(
-        pics,
-        row,
-        col,
-        size,
-        choice.part,
-        [choice.pu, choice.second.pu],
-        strides,
-        par.bit_depth.bits(),
-        scratch,
-    );
-    let any = choice.kind != InterKind::Skip
-        && inter_quantize(src, geo, par, strides, ctx, scratch, row, col, size, false);
+    let any = if prepared {
+        choice.kind != InterKind::Skip
+    } else {
+        predict_inter_units(
+            pics,
+            row,
+            col,
+            size,
+            choice.part,
+            [choice.pu, choice.second.pu],
+            strides,
+            par.bit_depth.bits(),
+            scratch,
+        );
+        choice.kind != InterKind::Skip
+            && inter_quantize(
+                src, geo, par, strides, ctx, scratch, row, col, size, false, tbs,
+            )
+    };
     if any {
         store_inter_recon(rec, geo, tbs, scratch);
     } else {
@@ -4170,6 +4443,9 @@ fn commit_inter<W: CabacWriter>(
     CuMotion {
         first: entry(choice.pu),
         second: (choice.part != PartMode::Whole).then(|| (choice.part, entry(choice.second.pu))),
+        cbf: choice
+            .tu_split
+            .then(|| std::array::from_fn(|quadrant| any && scratch.inter_nz[quadrant])),
     }
 }
 
@@ -4188,6 +4464,9 @@ pub(crate) struct VideoStream {
     sao: bool,
     effort: crate::Speed,
     persistent_rice: bool,
+    /// Scale of the activity-based QP offsets (see
+    /// [`crate::video::VideoConfig::aq_strength`]).
+    pub(crate) aq_strength: f32,
 }
 
 #[cfg(feature = "video")]
@@ -4237,6 +4516,7 @@ impl VideoStream {
             sao,
             effort,
             persistent_rice,
+            aq_strength: 1.0,
         }
     }
 
@@ -4294,13 +4574,24 @@ impl VideoStream {
         // The picture's activity AQ map with the lookahead's deltas folded
         // in, one offset per quantization group.
         let qp = biased_qp(self.quality, qp_offset);
-        let aq_map = qp_hint
-            .filter(|_| activity_aq_enabled(qp, false))
-            .map(|hint| {
+        let strength = self.aq_strength.clamp(0.0, 2.0);
+        let aq_map = (activity_aq_enabled(qp, false) && (qp_hint.is_some() || strength != 1.0))
+            .then(|| {
                 use crate::aq::{MAX_AQ_OFFSET, QG_SIZE, QGS_PER_CTU, qg_z};
                 let ctus_x = (yuv.width as usize).div_ceil(64);
                 let ctus_y = (yuv.height as usize).div_ceil(64);
                 let mut map = activity_qp_offsets(yuv, ctus_x, ctus_y, qp, false);
+                if strength != 1.0 {
+                    for offset in &mut map {
+                        *offset = (f32::from(*offset) * strength)
+                            .round()
+                            .clamp(-f32::from(MAX_AQ_OFFSET), f32::from(MAX_AQ_OFFSET))
+                            as i8;
+                    }
+                }
+                let Some(hint) = qp_hint else {
+                    return map;
+                };
                 let rows = hint.deltas.len().checked_div(hint.stride).unwrap_or(0);
                 for (index, offset) in map.iter_mut().enumerate() {
                     let (ctu, z) = (index / QGS_PER_CTU, index % QGS_PER_CTU);
@@ -5803,17 +6094,9 @@ fn push_sorted_unique_candidate(
 }
 
 /// Bound the expensive reconstruction pass for the lossless CU search (lossy
-/// CUs rank their whole shortlist with [`luma_rate_proxy`] instead) and for
-/// the 4×4 PUs of PART_NxN. Three 8×8 candidates and two 16×16 candidates
-/// recover nearly all of the full shortlist gain; a relative SATD gate usually
-/// reduces this to two candidates on easy blocks. A 4×4 PU's SATD ranking is
-/// too weak for a gate: its best four go to full RD (−0.27% BD-rate for ~3%
-/// of encode time over two).
+/// CUs rank their whole shortlist with [`luma_rate_proxy`] instead).
 #[inline]
 fn full_rdo_candidate_count(candidates: &[IntraModeCandidate], lu: usize) -> usize {
-    if lu == 4 {
-        return 4.min(candidates.len());
-    }
     let min_count = 2.min(candidates.len());
     let max_count = (if lu == 8 { 3 } else { 2 }).min(candidates.len());
     if min_count == max_count {
@@ -5938,6 +6221,12 @@ fn encode_luma_mode_rem<W: CabacWriter>(enc: &mut W, mode: u8, mpm: &[u8; 3]) {
 /// of the lossy path compares.
 #[inline]
 fn block_sse(orig: &[u16], rec: &[u16], n: usize) -> f32 {
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: both target features are available, and the kernel
+        // checks that both slices contain the full block.
+        return unsafe { crate::avx::block_sse_avx2_fma(orig, rec, n) };
+    }
     crate::cost::weighted_sse(n, n, |r, c| {
         i32::from(orig[r * n + c]) - i32::from(rec[r * n + c])
     })
@@ -5947,6 +6236,13 @@ fn block_sse(orig: &[u16], rec: &[u16], n: usize) -> f32 {
 /// a strided reconstruction plane at (row, col); see [`block_sse`].
 #[inline]
 fn sse_plane(orig: &[u16], plane: &[u16], row: usize, col: usize, stride: usize, n: usize) -> f32 {
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if n >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        let rec = &plane[row * stride + col..];
+        // SAFETY: both target features are available, and the kernel
+        // checks that the full region fits in the supplied slices.
+        return unsafe { crate::avx::plane_sse_avx2_fma(orig, rec, stride, n) };
+    }
     crate::cost::weighted_sse(n, n, |r, c| {
         i32::from(orig[r * n + c]) - i32::from(plane[(row + r) * stride + col + c])
     })
@@ -6829,6 +7125,7 @@ pub(crate) struct CompressionContext {
     inverse: Box<[i32]>,
     transform_tmp: Box<[i32]>,
     levels: Box<[i16]>,
+    best_levels: Box<[i16]>,
     scanned: [i16; 1024],
     angular: intra::AngularScratch,
     chroma_tbs: [ChromaTb; 2],
@@ -6874,11 +7171,13 @@ pub(crate) struct CompressionContext {
     /// Block vector of the CU just coded, or `None` when it was intra/palette.
     /// Read back by [`encode_cu_leaf`] to publish the motion field.
     last_cu_bv: Option<(i16, i16)>,
-    /// [`inter_quantize`]'s results, one 1024-entry slot per transform block:
-    /// levels in scan order, reconstruction, and whether any level is nonzero.
+    /// [`inter_quantize`]'s levels in scan order, reconstruction, and whether
+    /// each block has a nonzero level. Blocks are packed by sample count.
     inter_zz: Vec<i16>,
     inter_rec: Vec<u16>,
     inter_nz: [bool; INTER_TBS],
+    /// Keep the incumbent's residual trial available while pricing a challenger.
+    inter_residual_backup: InterResidualBackup,
     /// [`predict_inter`]'s prediction of the current block.
     inter_pred_y: Vec<u16>,
     /// A CU's prediction while it is assembled from two prediction units,
@@ -6902,6 +7201,13 @@ pub(crate) struct CompressionContext {
     pred_weights: Option<PredWeights>,
     /// Buffers of [`search_cu32`], taken out while it runs.
     cu_search: Cu32Search,
+}
+
+#[derive(Default)]
+struct InterResidualBackup {
+    zz: Vec<i16>,
+    rec: Vec<u16>,
+    nz: [bool; INTER_TBS],
 }
 
 /// Per-TU coefficient storage for the 64×64-CU (four-32×32-TU) CTU path: four
@@ -6929,6 +7235,70 @@ impl Cu64Scratch {
 }
 
 impl CompressionContext {
+    /// Reconstruct the quantized residual before any cross-component
+    /// contribution. A cleared CBF makes the inverse identically zero.
+    #[inline]
+    fn inverse_residual(&mut self, n: usize, qp: u8, bit_depth: u8, luma: bool, nonzero: bool) {
+        if !nonzero {
+            self.inverse[..n * n].fill(0);
+            return;
+        }
+        crate::hevc_transform::run_dequantize(
+            self.dequantize,
+            &self.levels,
+            n,
+            qp,
+            bit_depth,
+            self.tools.scaling.and_then(|s| s.factor(n, luma)),
+            &mut self.dequant,
+        );
+        crate::hevc_transform::run_inv_transform(
+            self.inv_transform,
+            &self.dequant,
+            n,
+            bit_depth,
+            &mut self.inverse,
+            &mut self.transform_tmp,
+            luma,
+        );
+    }
+
+    #[inline]
+    fn luma_trial_distortion(
+        &mut self,
+        n: usize,
+        qp: u8,
+        bit_depth: u8,
+        max_val: u16,
+        nonzero: bool,
+    ) -> f32 {
+        let len = n * n;
+        let rec = if nonzero {
+            self.inverse_residual(n, qp, bit_depth, true, nonzero);
+            intra::reconstruct_into(
+                &self.pred[..len],
+                &self.inverse[..len],
+                n,
+                max_val,
+                &mut self.reconstructed,
+            );
+            &self.reconstructed[..len]
+        } else {
+            &self.pred[..len]
+        };
+        block_sse(&self.orig[..len], rec, n)
+    }
+
+    #[inline]
+    fn chroma_source(&self, component: usize, offset: usize, len: usize) -> &[u16] {
+        let plane = if component == 0 {
+            &self.chroma_orig_cb
+        } else {
+            &self.chroma_orig_cr
+        };
+        &plane[offset..offset + len]
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             satd: crate::cost::resolve_satd(),
@@ -6950,6 +7320,7 @@ impl CompressionContext {
             inverse: vec![0; 1024].into_boxed_slice(),
             transform_tmp: vec![0; 1024].into_boxed_slice(),
             levels: vec![0; 1024].into_boxed_slice(),
+            best_levels: vec![0; 1024].into_boxed_slice(),
             scanned: [0; 1024],
             angular: intra::AngularScratch::new(),
             chroma_tbs: [ChromaTb::new(), ChromaTb::new()],
@@ -6973,6 +7344,7 @@ impl CompressionContext {
             inter_zz: Vec::new(),
             inter_rec: Vec::new(),
             inter_nz: [false; INTER_TBS],
+            inter_residual_backup: InterResidualBackup::default(),
             inter_pred_y: Vec::new(),
             unit_pred_y: Vec::new(),
             unit_pred_cb: Vec::new(),
@@ -6988,6 +7360,15 @@ impl CompressionContext {
             pred_weights: None,
             cu_search: Cu32Search::default(),
         }
+    }
+
+    // These buffers are enough to commit a prepared non-skip trial even
+    // after another motion has replaced the scratch prediction.
+    fn swap_inter_residuals(&mut self) {
+        let backup = &mut self.inter_residual_backup;
+        std::mem::swap(&mut self.inter_zz, &mut backup.zz);
+        std::mem::swap(&mut self.inter_rec, &mut backup.rec);
+        std::mem::swap(&mut self.inter_nz, &mut backup.nz);
     }
 
     #[inline]
@@ -7139,6 +7520,7 @@ impl CuTreeState<'_> {
             .unwrap_or(CuMotion {
                 first: crate::ibc::BV_INTRA,
                 second: None,
+                cbf: None,
             })
             .write(&mut *self.bv_map, self.mode_stride, row, col, size);
     }
@@ -7337,6 +7719,7 @@ fn encode_cu_leaf<W: CabacWriter>(
                 .map(|bv| crate::ibc::pack_bv(bv.0, bv.1))
                 .unwrap_or(crate::ibc::BV_INTRA),
             second: None,
+            cbf: None,
         })
         .write(&mut *state.bv_map, state.mode_stride, row, col, size);
     fill_cu_depth(&mut *state.cu_depth, row, col, size, depth, state.cu_stride);
@@ -7631,38 +8014,60 @@ fn region_sse_plain(
     col: usize,
     size: usize,
 ) -> f32 {
-    let mut sse = 0.0f64;
-    for r in 0..size {
-        let sy = (row + r).min(s.src_yh - 1);
-        for c in 0..size {
-            let sx = (col + c).min(s.src_yw - 1);
-            let src = yuv.y[sy * s.src_yw + sx] as f64;
-            let rec = rec_y[(row + r) * s.w + (col + c)] as f64;
-            let d = src - rec;
-            sse += d * d;
-        }
-    }
+    let mut sse = plane_sse_plain(
+        &yuv.y,
+        rec_y,
+        (s.src_yw, s.src_yh),
+        s.w,
+        (row, col),
+        (size, size),
+    );
     if !rec_cb.is_empty() {
-        let cw_s = size / s.sub_w;
-        let ch_s = size / s.sub_h;
-        let cr0 = row / s.sub_h;
-        let cc0 = col / s.sub_w;
-        let planes: [(&[u16], &[u16]); 2] =
-            [(rec_cb, yuv.cb.as_slice()), (rec_cr, yuv.cr.as_slice())];
-        for (rec_plane, src_plane) in planes {
-            for r in 0..ch_s {
-                let sy = (cr0 + r).min(s.src_ch - 1);
-                for c in 0..cw_s {
-                    let sx = (cc0 + c).min(s.src_cw - 1);
-                    let src = src_plane[sy * s.src_cw + sx] as f64;
-                    let rec = rec_plane[(cr0 + r) * s.cw + (cc0 + c)] as f64;
-                    let d = src - rec;
-                    sse += d * d;
-                }
-            }
+        let pos = (row / s.sub_h, col / s.sub_w);
+        let size = (size / s.sub_w, size / s.sub_h);
+        for (src, rec) in [(&yuv.cb, rec_cb), (&yuv.cr, rec_cr)] {
+            sse += plane_sse_plain(src, rec, (s.src_cw, s.src_ch), s.cw, pos, size);
         }
     }
+    // Even the largest CU's sum fits in the exact integer range of f64,
+    // so casting the integer sum directly gives the same f32 distortion.
     sse as f32
+}
+
+/// Integer SSE for one plane, repeating the source border over padding.
+fn plane_sse_plain(
+    src: &[u16],
+    rec: &[u16],
+    (src_w, src_h): (usize, usize),
+    rec_stride: usize,
+    (row, col): (usize, usize),
+    (w, h): (usize, usize),
+) -> u64 {
+    let square = |a: u16, b: u16| {
+        let d = u32::from(a.abs_diff(b));
+        u64::from(d * d)
+    };
+    let mut sse = 0;
+    for r in row..row + h {
+        let sy = r.min(src_h - 1) * src_w;
+        let source = &src[sy..sy + src_w];
+        let at = r * rec_stride + col;
+        let recon = &rec[at..at + w];
+        sse += if col + w <= src_w {
+            source[col..col + w]
+                .iter()
+                .zip(recon)
+                .map(|(&a, &b)| square(a, b))
+                .sum::<u64>()
+        } else {
+            recon
+                .iter()
+                .enumerate()
+                .map(|(c, &b)| square(source[(col + c).min(src_w - 1)], b))
+                .sum::<u64>()
+        };
+    }
+    sse
 }
 
 /// Trial-encode one CU into a fractional-bit estimator (real reconstruction into
@@ -8179,24 +8584,7 @@ fn code_ctu_as_cu64<W: CabacWriter>(
                 true,
             );
         }
-        crate::hevc_transform::run_dequantize(
-            scratch.dequantize,
-            &scratch.levels,
-            32,
-            qp,
-            bit_depth.bits(),
-            scratch.tools.scaling.and_then(|s| s.factor(32, true)),
-            &mut scratch.dequant,
-        );
-        crate::hevc_transform::run_inv_transform(
-            scratch.inv_transform,
-            &scratch.dequant,
-            32,
-            bit_depth.bits(),
-            &mut scratch.inverse,
-            &mut scratch.transform_tmp,
-            false,
-        );
+        scratch.inverse_residual(32, qp, bit_depth.bits(), true, nonzero);
         intra::reconstruct_into(
             &scratch.pred[..1024],
             &scratch.inverse[..1024],
@@ -8415,24 +8803,7 @@ fn code_ctu_as_cu64<W: CabacWriter>(
                 };
                 advance_residual_contexts(&mut est_ctx, zz, 4, false, chroma_scan_idx, true);
             }
-            crate::hevc_transform::run_dequantize(
-                scratch.dequantize,
-                &scratch.levels,
-                16,
-                chroma_qp,
-                bit_depth.bits(),
-                scratch.tools.scaling.and_then(|s| s.factor(16, false)),
-                &mut scratch.dequant,
-            );
-            crate::hevc_transform::run_inv_transform(
-                scratch.inv_transform,
-                &scratch.dequant,
-                16,
-                bit_depth.bits(),
-                &mut scratch.inverse,
-                &mut scratch.transform_tmp,
-                false,
-            );
+            scratch.inverse_residual(16, chroma_qp, bit_depth.bits(), false, nonzero);
             intra::reconstruct_into(
                 &scratch.pred[..256],
                 &scratch.inverse[..256],
@@ -9520,43 +9891,6 @@ fn aggregate_lossless_chroma(
     (cb, cr)
 }
 
-fn advance_lossless_luma_tree_context(
-    tree: &TuTreeScratch,
-    node: usize,
-    size: usize,
-    depth: usize,
-    coeff_offset: usize,
-    ctx: &mut ContextSet,
-) {
-    if size > 4 && tree.split[node] {
-        let child = size / 2;
-        let child_len = child * child;
-        for quadrant in 0..4 {
-            advance_lossless_luma_tree_context(
-                tree,
-                node * 4 + 1 + quadrant,
-                child,
-                depth + 1,
-                coeff_offset + quadrant * child_len,
-                ctx,
-            );
-        }
-        return;
-    }
-    let nonzero = tree.node_y_nz[node];
-    let _ = ctx.cbf_luma[if depth == 0 { 1 } else { 0 }].estimate_and_update(nonzero as u8);
-    if nonzero {
-        advance_residual_contexts(
-            ctx,
-            &tree.y_zz[coeff_offset..coeff_offset + size * size],
-            size.trailing_zeros(),
-            true,
-            tree.node_y_scan_idx[node],
-            false,
-        );
-    }
-}
-
 /// Per-TB choice between the 4×4 DST and transform skip for a committed luma
 /// TB at transform depth 1 (an 8×8 CU's split children and the NxN PUs — the
 /// only 4×4 luma TBs this encoder produces).
@@ -9792,7 +10126,7 @@ fn commit_split_luma(
     geom: LumaSplitGeom,
     coding: LumaTbCoding,
     ctx: &ContextSet,
-) -> bool {
+) -> (bool, f32) {
     let LumaSplitGeom {
         stride,
         coded_yh,
@@ -9816,6 +10150,10 @@ fn commit_split_luma(
     let scan = dct::coeff_scan(log2_child, scan_idx);
     let ctus_x = stride.div_ceil(64);
     let mut residual_ctx = ctx.clone();
+    // Price each child while advancing the contexts needed by the next
+    // child's RDOQ. Keep the split flag, CBF and residual sums in syntax order.
+    let mut rate =
+        residual_ctx.split_transform_flag[split_transform_context(parent)].estimate_and_update(1);
     let mut any_nonzero = false;
 
     // HEVC performs intra prediction per transform block, not once per CU: each
@@ -9947,9 +10285,9 @@ fn commit_split_luma(
         scratch.tu_tree.y_ts[index] = transform_skip;
         scratch.tu_tree.y_rdpcm[index] = rdpcm_tb;
         any_nonzero |= nonzero;
-        let _ = residual_ctx.cbf_luma[0].estimate_and_update(nonzero as u8);
+        rate += residual_ctx.cbf_luma[0].estimate_and_update(nonzero as u8);
         if nonzero {
-            advance_residual_contexts_ts(
+            rate += estimate_residual_bits_ts(
                 &mut residual_ctx,
                 packed,
                 log2_child,
@@ -9972,24 +10310,7 @@ fn commit_split_luma(
             }
         } else {
             if !ts_decided {
-                crate::hevc_transform::run_dequantize(
-                    scratch.dequantize,
-                    &scratch.levels,
-                    child,
-                    qp,
-                    bit_depth,
-                    scratch.tools.scaling.and_then(|s| s.factor(child, true)),
-                    &mut scratch.dequant,
-                );
-                crate::hevc_transform::run_inv_transform(
-                    scratch.inv_transform,
-                    &scratch.dequant,
-                    child,
-                    bit_depth,
-                    &mut scratch.inverse,
-                    &mut scratch.transform_tmp,
-                    true,
-                );
+                scratch.inverse_residual(child, qp, bit_depth, true, nonzero);
             }
             if residual_ctx.cross_component {
                 scratch.ccp_child_luma_res[index * child_len..(index + 1) * child_len]
@@ -10011,7 +10332,7 @@ fn commit_split_luma(
         }
     }
 
-    any_nonzero
+    (any_nonzero, rate)
 }
 
 #[inline]
@@ -10305,27 +10626,7 @@ fn commit_split_chroma(
                         dst_row[..child_side].copy_from_slice(src_row);
                     }
                 } else {
-                    crate::hevc_transform::run_dequantize(
-                        scratch.dequantize,
-                        &scratch.levels,
-                        child_side,
-                        chroma_qp,
-                        bit_depth,
-                        scratch
-                            .tools
-                            .scaling
-                            .and_then(|s| s.factor(child_side, false)),
-                        &mut scratch.dequant,
-                    );
-                    crate::hevc_transform::run_inv_transform(
-                        scratch.inv_transform,
-                        &scratch.dequant,
-                        child_side,
-                        bit_depth,
-                        &mut scratch.inverse,
-                        &mut scratch.transform_tmp,
-                        false,
-                    );
+                    scratch.inverse_residual(child_side, chroma_qp, bit_depth, false, nonzero);
                     let luma_offset = child_index * child_len;
                     add_cross_component(
                         &mut scratch.inverse[..child_len],
@@ -10586,24 +10887,8 @@ fn evaluate_chroma_mode(
                 }
             }
 
-            crate::hevc_transform::run_dequantize(
-                scratch.dequantize,
-                &scratch.levels,
-                side,
-                chroma_qp,
-                bit_depth,
-                scratch.tools.scaling.and_then(|s| s.factor(side, false)),
-                &mut scratch.dequant,
-            );
-            crate::hevc_transform::run_inv_transform(
-                scratch.inv_transform,
-                &scratch.dequant,
-                side,
-                bit_depth,
-                &mut scratch.inverse,
-                &mut scratch.transform_tmp,
-                false,
-            );
+            let coded = *nonzero;
+            scratch.inverse_residual(side, chroma_qp, bit_depth, false, coded);
             if let Some(offset) = ccp_luma {
                 add_cross_component(
                     &mut scratch.inverse[..block_len],
@@ -10618,9 +10903,12 @@ fn evaluate_chroma_mode(
                 max_val,
                 &mut scratch.reconstructed,
             );
-            distortion += block_sse(orig, &scratch.reconstructed[..block_len], side);
-            if estimate_rate && distortion >= cost_limit {
-                return distortion;
+            if estimate_rate {
+                let orig = scratch.chroma_source(component, 0, block_len);
+                distortion += block_sse(orig, &scratch.reconstructed[..block_len], side);
+                if distortion >= cost_limit {
+                    return distortion;
+                }
             }
             let rec_plane = if component == 0 {
                 &mut rec_cb[..]
@@ -11074,11 +11362,12 @@ fn encode_cu_nxn<W: CabacWriter>(
             ),
         };
 
+        // All MPMs participate in this same stable ranking. Only the first
+        // four modes reach full RD, including when fourth place is tied.
         let mut rmd = [IntraModeCandidate {
             mode: 0,
             cost: f32::MAX,
-        }; 8];
-        let mut mode_costs = [f32::MAX; 35];
+        }; 4];
         let mut tested = [false; 35];
         let lambda_mode = lambda.sqrt();
         let mut test_mode = |mode: u8| -> Option<f32> {
@@ -11090,7 +11379,6 @@ fn encode_cu_nxn<W: CabacWriter>(
             predict(mode, &mut scratch.pred, &mut scratch.angular);
             let cost = scratch.satd(&scratch.orig[..PU_LEN], &scratch.pred[..PU_LEN], PU) as f32
                 + lambda_mode * estimated_luma_mode_bins(mode, &mpm) as f32;
-            mode_costs[index] = cost;
             update_intra_candidate(&mut rmd, mode, cost);
             Some(cost)
         };
@@ -11122,29 +11410,11 @@ fn encode_cu_nxn<W: CabacWriter>(
             let _ = test_mode(mode);
         }
 
-        let mut candidates = [IntraModeCandidate {
-            mode: 0,
-            cost: f32::MAX,
-        }; 11];
-        let mut candidate_count = 0usize;
-        for candidate in rmd {
-            push_sorted_unique_candidate(&mut candidates, &mut candidate_count, candidate);
-        }
-        for mode in mpm {
-            push_sorted_unique_candidate(
-                &mut candidates,
-                &mut candidate_count,
-                IntraModeCandidate {
-                    mode,
-                    cost: mode_costs[mode as usize],
-                },
-            );
-        }
-        let full_count = full_rdo_candidate_count(&candidates[..candidate_count], PU);
-        let mut best_mode = candidates[0].mode;
+        let mut best_mode = rmd[0].mode;
         let mut best_cost = f32::MAX;
+        let mut best_levels = [0i16; PU_LEN];
 
-        for candidate in &candidates[..full_count] {
+        for candidate in rmd {
             let mode = candidate.mode;
             let scan_idx = dct::scan_idx_for(mode, 2, true, false);
             let scan = dct::coeff_scan(2, scan_idx);
@@ -11220,41 +11490,17 @@ fn encode_cu_nxn<W: CabacWriter>(
             if rate_cost >= best_cost {
                 continue;
             }
-            crate::hevc_transform::run_dequantize(
-                scratch.dequantize,
-                &scratch.levels,
-                PU,
-                qp,
-                bit_depth.bits(),
-                scratch.tools.scaling.and_then(|s| s.factor(PU, true)),
-                &mut scratch.dequant,
-            );
-            crate::hevc_transform::run_inv_transform(
-                scratch.inv_transform,
-                &scratch.dequant,
-                PU,
-                bit_depth.bits(),
-                &mut scratch.inverse,
-                &mut scratch.transform_tmp,
-                true,
-            );
-            intra::reconstruct_into(
-                &scratch.pred[..PU_LEN],
-                &scratch.inverse[..PU_LEN],
-                PU,
-                max_val,
-                &mut scratch.reconstructed,
-            );
-            let cost = block_sse(
-                &scratch.orig[..PU_LEN],
-                &scratch.reconstructed[..PU_LEN],
-                PU,
-            ) + rate_cost;
+            let cost = scratch.luma_trial_distortion(PU, qp, bit_depth.bits(), max_val, nonzero)
+                + rate_cost;
             if cost < best_cost {
                 best_cost = cost;
                 best_mode = mode;
                 core::mem::swap(&mut scratch.pred, &mut scratch.best_pred);
-                core::mem::swap(&mut scratch.coeff, &mut scratch.best_coeff);
+                if scratch.rdoq_in_loop {
+                    best_levels.copy_from_slice(&scratch.levels[..PU_LEN]);
+                } else {
+                    core::mem::swap(&mut scratch.coeff, &mut scratch.best_coeff);
+                }
             }
         }
 
@@ -11264,27 +11510,37 @@ fn encode_cu_nxn<W: CabacWriter>(
         luma_modes[pu_index] = best_mode;
         pu_mpm[pu_index] = mpm;
         nxn_cost += best_cost;
+        // Further PU costs are nonnegative unless transform skip can
+        // subtract a gain below. Ties already go to 2Nx2N.
+        if !rdoq_ctx.transform_skip_enabled && nxn_cost >= challenger_cost {
+            return false;
+        }
 
         let scan_idx = dct::scan_idx_for(best_mode, 2, true, false);
         let scan = dct::coeff_scan(2, scan_idx);
-        let tb = crate::hevc_transform::RdoqTb {
-            coeff: &scratch.best_coeff,
-            n: PU,
-            qp,
-            bit_depth: bit_depth.bits(),
-            scan,
-            scan_idx,
-            lambda,
-            scaling: scratch.tools.scaling.and_then(|s| s.table(PU, true)),
-            transform_skip: false,
-        };
-        crate::hevc_transform::rdoq_luma_at_depth_with_sign_hiding_into(
-            &tb,
-            1,
-            &rdoq_ctx,
-            &mut scratch.levels,
-            &mut scratch.rdoq,
-        );
+        if scratch.rdoq_in_loop {
+            // The trial used this PU's depth and pre-residual contexts.
+            scratch.levels[..PU_LEN].copy_from_slice(&best_levels);
+        } else {
+            let tb = crate::hevc_transform::RdoqTb {
+                coeff: &scratch.best_coeff,
+                n: PU,
+                qp,
+                bit_depth: bit_depth.bits(),
+                scan,
+                scan_idx,
+                lambda,
+                scaling: scratch.tools.scaling.and_then(|s| s.table(PU, true)),
+                transform_skip: false,
+            };
+            crate::hevc_transform::rdoq_luma_at_depth_with_sign_hiding_into(
+                &tb,
+                1,
+                &rdoq_ctx,
+                &mut scratch.levels,
+                &mut scratch.rdoq,
+            );
+        }
         let ts_decided = rdoq_ctx.transform_skip_enabled;
         let mut transform_skip = false;
         if ts_decided {
@@ -11340,24 +11596,7 @@ fn encode_cu_nxn<W: CabacWriter>(
         }
 
         if !ts_decided {
-            crate::hevc_transform::run_dequantize(
-                scratch.dequantize,
-                &scratch.levels,
-                PU,
-                qp,
-                bit_depth.bits(),
-                scratch.tools.scaling.and_then(|s| s.factor(PU, true)),
-                &mut scratch.dequant,
-            );
-            crate::hevc_transform::run_inv_transform(
-                scratch.inv_transform,
-                &scratch.dequant,
-                PU,
-                bit_depth.bits(),
-                &mut scratch.inverse,
-                &mut scratch.transform_tmp,
-                true,
-            );
+            scratch.inverse_residual(PU, qp, bit_depth.bits(), true, nonzero);
         }
         if rdoq_ctx.cross_component {
             scratch.ccp_child_luma_res[pu_index * PU_LEN..(pu_index + 1) * PU_LEN]
@@ -12185,10 +12424,8 @@ fn encode_cu<W: CabacWriter>(
         mode: PLANAR,
         cost: f32::MAX,
     }; MAX_RD_MODES];
-    let mut rd_mode_count = 0usize;
-    for &candidate in &rmd[..fast_mode_count] {
-        push_sorted_unique_candidate(&mut rd_candidates, &mut rd_mode_count, candidate);
-    }
+    rd_candidates[..fast_mode_count].copy_from_slice(&rmd[..fast_mode_count]);
+    let mut rd_mode_count = fast_mode_count;
     for &mode in &mpm {
         push_sorted_unique_candidate(
             &mut rd_candidates,
@@ -12401,36 +12638,7 @@ fn encode_cu<W: CabacWriter>(
             // decision. Avoid a redundant reconstruction and full-block SSE pass.
             rate_cost
         } else {
-            crate::hevc_transform::run_dequantize(
-                scratch.dequantize,
-                &scratch.levels,
-                lu,
-                qp,
-                bit_depth.bits(),
-                scratch.tools.scaling.and_then(|s| s.factor(lu, true)),
-                &mut scratch.dequant,
-            );
-            crate::hevc_transform::run_inv_transform(
-                scratch.inv_transform,
-                &scratch.dequant,
-                lu,
-                bit_depth.bits(),
-                &mut scratch.inverse,
-                &mut scratch.transform_tmp,
-                false,
-            );
-            intra::reconstruct_into(
-                &scratch.pred[..num_luma],
-                &scratch.inverse[..num_luma],
-                lu,
-                max_val,
-                &mut scratch.reconstructed,
-            );
-            block_sse(
-                &scratch.orig[..num_luma],
-                &scratch.reconstructed[..num_luma],
-                lu,
-            ) + rate_cost
+            scratch.luma_trial_distortion(lu, qp, bit_depth.bits(), max_val, nonzero) + rate_cost
         };
         if cost < best_rd_cost {
             best_rd_cost = cost;
@@ -12441,6 +12649,8 @@ fn encode_cu<W: CabacWriter>(
             core::mem::swap(&mut scratch.pred, &mut scratch.best_pred);
             if lossless {
                 core::mem::swap(&mut scratch.residual, &mut scratch.best_residual);
+            } else if scratch.rdoq_in_loop {
+                core::mem::swap(&mut scratch.levels, &mut scratch.best_levels);
             } else {
                 core::mem::swap(&mut scratch.coeff, &mut scratch.best_coeff);
             }
@@ -12562,6 +12772,10 @@ fn encode_cu<W: CabacWriter>(
             implicit_rdpcm_mode(luma_mode, scratch.implicit_rdpcm),
             &mut scratch.levels,
         );
+    } else if scratch.rdoq_in_loop {
+        // The mode search used the same CBF depth and residual models.
+        // Only non-residual syntax has been emitted since the trial.
+        core::mem::swap(&mut scratch.levels, &mut scratch.best_levels);
     } else {
         let tb = crate::hevc_transform::RdoqTb {
             coeff: &scratch.best_coeff,
@@ -12595,24 +12809,7 @@ fn encode_cu<W: CabacWriter>(
             *dst = residual;
         }
     } else {
-        crate::hevc_transform::run_dequantize(
-            scratch.dequantize,
-            &scratch.levels,
-            lu,
-            qp,
-            bit_depth.bits(),
-            scratch.tools.scaling.and_then(|s| s.factor(lu, true)),
-            &mut scratch.dequant,
-        );
-        crate::hevc_transform::run_inv_transform(
-            scratch.inv_transform,
-            &scratch.dequant,
-            lu,
-            bit_depth.bits(),
-            &mut scratch.inverse,
-            &mut scratch.transform_tmp,
-            false,
-        );
+        scratch.inverse_residual(lu, qp, bit_depth.bits(), true, y_nz_unsplit);
         if ctx.cross_component {
             scratch.ccp_luma_res[..num_luma].copy_from_slice(&scratch.inverse[..num_luma]);
         }
@@ -12624,30 +12821,6 @@ fn encode_cu<W: CabacWriter>(
         max_val,
         &mut scratch.reconstructed,
     );
-    let d_unsplit = {
-        block_sse(
-            &scratch.orig[..num_luma],
-            &scratch.reconstructed[..num_luma],
-            lu,
-        )
-    };
-    let r_unsplit = {
-        let mut tctx = ctx.clone();
-        let mut r = tctx.split_transform_flag[split_transform_context(lu)].estimate_and_update(0);
-        r += tctx.cbf_luma[1].estimate_and_update(y_nz_unsplit as u8);
-        if y_nz_unsplit {
-            r += estimate_residual_bits(
-                &mut tctx,
-                &scratch.scanned[..num_luma],
-                luma_log2_ts,
-                true,
-                luma_scan_idx,
-                !lossless,
-            );
-        }
-        r
-    };
-
     // ── Split luma (if allowed): reconstruct into rec_y + tu_tree, cost it ──────
     // commit_split_luma leaves scratch.reconstructed / scratch.scanned untouched,
     // so the unsplit candidate above survives for a possible rollback.
@@ -12661,7 +12834,30 @@ fn encode_cu<W: CabacWriter>(
         );
         (TuLayout::Recursive, nonzero)
     } else if split_allowed {
-        let y_nz_split = commit_split_luma(
+        let d_unsplit = block_sse(
+            &scratch.orig[..num_luma],
+            &scratch.reconstructed[..num_luma],
+            lu,
+        );
+        let r_unsplit = {
+            let mut tctx = ctx.clone();
+            let mut r =
+                tctx.split_transform_flag[split_transform_context(lu)].estimate_and_update(0);
+            r += tctx.cbf_luma[1].estimate_and_update(y_nz_unsplit as u8);
+            if y_nz_unsplit {
+                r += estimate_residual_bits(
+                    &mut tctx,
+                    &scratch.scanned[..num_luma],
+                    luma_log2_ts,
+                    true,
+                    luma_scan_idx,
+                    true,
+                );
+            }
+            r
+        };
+
+        let (y_nz_split, r_split) = commit_split_luma(
             scratch,
             rec_y,
             LumaSplitGeom {
@@ -12691,31 +12887,6 @@ fn encode_cu<W: CabacWriter>(
                 yw_stride,
                 lu,
             )
-        };
-        let r_split = {
-            let mut tctx = ctx.clone();
-            let mut r =
-                tctx.split_transform_flag[split_transform_context(lu)].estimate_and_update(1);
-            let child = lu / 2;
-            let child_len = child * child;
-            let log2_child = child.trailing_zeros();
-            for i in 0..4 {
-                let nz = scratch.tu_tree.y_nz[i];
-                r += tctx.cbf_luma[0].estimate_and_update(nz as u8);
-                if nz {
-                    let off = i * child_len;
-                    r += estimate_residual_bits_ts(
-                        &mut tctx,
-                        &scratch.tu_tree.y_zz[off..off + child_len],
-                        log2_child,
-                        true,
-                        scratch.tu_tree.y_scan_idx[i],
-                        !lossless && !scratch.tu_tree.y_rdpcm[i],
-                        scratch.tu_tree.y_ts[i],
-                    );
-                }
-            }
-            r
         };
         if d_split + lambda * r_split < d_unsplit + lambda * r_unsplit {
             (TuLayout::Split, y_nz_split)
@@ -12974,60 +13145,15 @@ fn encode_cu<W: CabacWriter>(
         } else {
             full_rdo_chroma_count(&ranked, chroma)
         };
-        let mut residual_ctx_after_luma = ctx.clone();
-        match tu_layout {
-            TuLayout::Unsplit => {
-                let _ = residual_ctx_after_luma.cbf_luma[1].estimate_and_update(y_nz as u8);
-                if y_nz {
-                    advance_residual_contexts(
-                        &mut residual_ctx_after_luma,
-                        &scratch.scanned[..num_luma],
-                        luma_log2_ts,
-                        true,
-                        luma_scan_idx,
-                        !lossless,
-                    );
-                }
-            }
-            TuLayout::Split => {
-                let child = lu / 2;
-                let child_len = child * child;
-                let child_log2 = child.trailing_zeros();
-                for index in 0..4 {
-                    let nonzero = scratch.tu_tree.y_nz[index];
-                    let _ = residual_ctx_after_luma.cbf_luma[0].estimate_and_update(nonzero as u8);
-                    if !nonzero {
-                        continue;
-                    }
-                    let offset = index * child_len;
-                    advance_residual_contexts_ts(
-                        &mut residual_ctx_after_luma,
-                        &scratch.tu_tree.y_zz[offset..offset + child_len],
-                        child_log2,
-                        true,
-                        scratch.tu_tree.y_scan_idx[index],
-                        !lossless && !scratch.tu_tree.y_rdpcm[index],
-                        scratch.tu_tree.y_ts[index],
-                    );
-                }
-            }
-            TuLayout::Recursive => {
-                advance_lossless_luma_tree_context(
-                    &scratch.tu_tree,
-                    0,
-                    lu,
-                    0,
-                    0,
-                    &mut residual_ctx_after_luma,
-                );
-            }
-        }
+        // Chroma uses separate CBF, last-position, significance, level,
+        // transform-skip and Rice contexts. Replaying the luma residuals
+        // on a clone would leave every model used below unchanged.
 
         // Cross-component prediction of the unsplit TU's chroma residuals
         // from its reconstructed luma residual (4:4:4, DM chroma, coded luma).
         let ccp_unsplit = is_444
             && !lossless
-            && residual_ctx_after_luma.cross_component
+            && ctx.cross_component
             && y_nz
             && matches!(tu_layout, TuLayout::Unsplit);
         let mut evaluate_chroma = |candidate: ChromaModeCandidate,
@@ -13043,28 +13169,34 @@ fn encode_cu<W: CabacWriter>(
             for t in 0..n_chroma_tb {
                 let sub_ch_row = ch_row + t * ctb;
                 let filt = is_444 && ctb > 4 && intra::should_filter_refs(mode, ctb);
-                let ((bc0, ba, bl), (rc0, ra, rl)) = intra::get_reference_samples_chroma_pair(
-                    rec_cb,
-                    rec_cr,
-                    intra::ChromaRefGeometry {
-                        stride: cw_stride,
-                        block_row: sub_ch_row,
-                        block_col: ch_col,
-                        chroma_h: coded_ch_h,
-                        n: ctb,
-                        sub_w,
-                        sub_h,
-                        luma_w: yw_stride,
-                        luma_h: coded_yh,
-                        luma_ctus_x,
-                        min_luma_pu: 8,
-                        // 4:2:2 lower TB (t=1) anchors decode-order at its own luma
-                        // row so the reconstructed upper TB is an available neighbor.
-                        cur_luma_row: lu_row + t * ctb * sub_h,
-                        cur_luma_col: lu_col,
-                        neutral,
-                    },
-                );
+                // Only the lower 4:2:2 block sees candidate-dependent
+                // references from the just reconstructed upper block.
+                let ((bc0, ba, bl), (rc0, ra, rl)) = if t == 0 {
+                    proxy_refs[0]
+                } else {
+                    intra::get_reference_samples_chroma_pair(
+                        rec_cb,
+                        rec_cr,
+                        intra::ChromaRefGeometry {
+                            stride: cw_stride,
+                            block_row: sub_ch_row,
+                            block_col: ch_col,
+                            chroma_h: coded_ch_h,
+                            n: ctb,
+                            sub_w,
+                            sub_h,
+                            luma_w: yw_stride,
+                            luma_h: coded_yh,
+                            luma_ctus_x,
+                            min_luma_pu: 8,
+                            // 4:2:2 lower TB (t=1) anchors decode-order at its own luma
+                            // row so the reconstructed upper TB is an available neighbor.
+                            cur_luma_row: lu_row + t * ctb * sub_h,
+                            cur_luma_col: lu_col,
+                            neutral,
+                        },
+                    )
+                };
                 let (baf, blf, bcf) = if filt {
                     let (above, left) = intra::filter_references(bc0, &ba, &bl, ctb);
                     let corner = ((ba[0] as i32 + 2 * bc0 as i32 + bl[0] as i32 + 2) >> 2) as u16;
@@ -13143,7 +13275,7 @@ fn encode_cu<W: CabacWriter>(
                                     },
                                     &mut scratch.residual,
                                     &scratch.ccp_luma_res,
-                                    &residual_ctx_after_luma,
+                                    ctx,
                                     &mut scratch.dequant,
                                     &mut scratch.coeff,
                                     &mut scratch.transform_tmp,
@@ -13175,7 +13307,7 @@ fn encode_cu<W: CabacWriter>(
                             };
                             crate::hevc_transform::rdoq_chroma_with_sign_hiding_into(
                                 &tb,
-                                &residual_ctx_after_luma,
+                                ctx,
                                 &mut scratch.levels,
                                 &mut scratch.rdoq,
                             );
@@ -13217,24 +13349,8 @@ fn encode_cu<W: CabacWriter>(
                             dst_row[..ctb].copy_from_slice(src_row);
                         }
                     } else {
-                        crate::hevc_transform::run_dequantize(
-                            scratch.dequantize,
-                            &scratch.levels,
-                            ctb,
-                            chroma_qp,
-                            bit_depth.bits(),
-                            scratch.tools.scaling.and_then(|s| s.factor(ctb, false)),
-                            &mut scratch.dequant,
-                        );
-                        crate::hevc_transform::run_inv_transform(
-                            scratch.inv_transform,
-                            &scratch.dequant,
-                            ctb,
-                            bit_depth.bits(),
-                            &mut scratch.inverse,
-                            &mut scratch.transform_tmp,
-                            false,
-                        );
+                        let coded = *nonzero;
+                        scratch.inverse_residual(ctb, chroma_qp, bit_depth.bits(), false, coded);
                         add_cross_component(
                             &mut scratch.inverse[..n_ch],
                             &scratch.ccp_luma_res[..n_ch],
@@ -13247,9 +13363,12 @@ fn encode_cu<W: CabacWriter>(
                             max_val,
                             &mut scratch.reconstructed,
                         );
-                        distortion += block_sse(orig, &scratch.reconstructed[..n_ch], ctb);
-                        if estimate_rate && distortion >= cost_limit {
-                            return distortion;
+                        if estimate_rate {
+                            let orig = scratch.chroma_source(component, source_offset, n_ch);
+                            distortion += block_sse(orig, &scratch.reconstructed[..n_ch], ctb);
+                            if distortion >= cost_limit {
+                                return distortion;
+                            }
                         }
                         for (src_row, dst_row) in scratch.reconstructed[..n_ch]
                             .chunks_exact(ctb)
@@ -13265,10 +13384,8 @@ fn encode_cu<W: CabacWriter>(
                 return distortion;
             }
 
-            // Follow the real syntax order so chroma residual estimates see
-            // the CABAC states produced by luma residual coding. Only the
-            // fractional sink is used; the arithmetic coder is untouched.
-            let mut trial_ctx = residual_ctx_after_luma.clone();
+            // Preserve syntax order within the shared Cb/Cr contexts.
+            let mut trial_ctx = ctx.clone();
             let mut trial_ictx = ictx.clone();
             let mut rate = estimate_chroma_mode_bits(&mut trial_ictx, candidate.syntax_idx);
             for tb in &scratch.chroma_tbs[..n_chroma_tb] {
@@ -13401,7 +13518,7 @@ fn encode_cu<W: CabacWriter>(
                 },
                 best_chroma.pred_mode,
                 best_chroma.syntax_idx == CHROMA_DM_SYNTAX_IDX,
-                &residual_ctx_after_luma,
+                ctx,
                 lossless,
             );
         }
@@ -14074,6 +14191,7 @@ fn code_cu_with_screen_content<W: CabacWriter>(
                 if let Some(choice) = revalidate_inter(choice, geo, par.lu, strides, inter) {
                     let entry = commit_inter(
                         enc, ctx, src, rec, geo, par, strides, inter.pics, aq, scratch, choice,
+                        false,
                     );
                     set_screen_content_cu_maps(mode_map, geo, par.lu, scratch);
                     scratch.last_cu_motion = Some(entry);
@@ -14099,10 +14217,21 @@ fn code_cu_with_screen_content<W: CabacWriter>(
                   aq: &mut AqCtuState,
                   scratch: &mut CompressionContext,
                   mode_map: &mut [u8],
-                  choice: InterChoice| {
+                  trial: InterTrial| {
         let pics = inter.expect("an inter trial implies a reference").pics;
         let entry = commit_inter(
-            enc, ctx, src, rec, geo, par, strides, pics, aq, scratch, choice,
+            enc,
+            ctx,
+            src,
+            rec,
+            geo,
+            par,
+            strides,
+            pics,
+            aq,
+            scratch,
+            trial.choice,
+            trial.prepared,
         );
         set_screen_content_cu_maps(mode_map, geo, par.lu, scratch);
         scratch.last_cu_motion = Some(entry);
@@ -14124,7 +14253,7 @@ fn code_cu_with_screen_content<W: CabacWriter>(
         && (trial.residual_free || intra_hopeless)
     {
         remember(scratch, CuDecision::Inter(trial.choice));
-        commit(enc, ctx, rec, aq, scratch, mode_map, trial.choice);
+        commit(enc, ctx, rec, aq, scratch, mode_map, trial);
         return;
     }
 
@@ -14159,7 +14288,7 @@ fn code_cu_with_screen_content<W: CabacWriter>(
             *ctx = saved_ctx;
             *ictx = saved_ictx;
             *aq = saved_aq;
-            commit(enc, ctx, rec, aq, scratch, mode_map, trial.choice);
+            commit(enc, ctx, rec, aq, scratch, mode_map, trial);
         } else {
             remember(scratch, CuDecision::Intra);
         }
@@ -14441,6 +14570,27 @@ mod tests {
             display_h: h as u32,
             chroma: crate::fmt::ChromaFormat::Yuv420,
             bit_depth: crate::fmt::BitDepth::Eight,
+        }
+    }
+
+    #[test]
+    fn empty_residual_uses_prediction_and_clears_cross_component_input() {
+        let mut scratch = CompressionContext::new();
+        for n in [4, 8, 16, 32] {
+            for i in 0..n * n {
+                scratch.orig[i] = (i * 19 % 256) as u16;
+                scratch.pred[i] = (i * 37 % 256) as u16;
+            }
+            // Exercise both paths with zero levels and stale reconstruction
+            // buffers from the preceding trial.
+            let full = scratch.luma_trial_distortion(n, 23, 8, 255, true);
+            scratch.reconstructed.fill(17);
+            scratch.inverse.fill(81);
+            let empty = scratch.luma_trial_distortion(n, 23, 8, 255, false);
+            assert_eq!(empty.to_bits(), full.to_bits());
+            scratch.inverse_residual(n, 23, 8, true, false);
+            assert!(scratch.inverse[..n * n].iter().all(|&v| v == 0));
+            assert!(scratch.inverse[n * n..].iter().all(|&v| v == 81));
         }
     }
 
@@ -14976,15 +15126,15 @@ mod tests {
         encode_inter_mode_flags(&mut intra, &mut ctx_intra, true, false);
         encode_inter_mode_flags(&mut ibc, &mut ctx_ibc, true, true);
         // Same two bins, same contexts, only pred_mode_flag's value differs.
-        let state = |m: &crate::cabac::engine::CtxModel| (m.p_state_idx, m.val_mps);
+        let state = |m: &crate::cabac::engine::CtxModel| (m.p_state_idx(), m.val_mps());
         assert_ne!(
             state(&ctx_intra.pred_mode_flag),
             state(&ctx_ibc.pred_mode_flag),
             "the two paths must drive pred_mode_flag to opposite symbols"
         );
         assert_eq!(
-            ctx_intra.cu_skip_flag[0].p_state_idx,
-            ctx_ibc.cu_skip_flag[0].p_state_idx
+            ctx_intra.cu_skip_flag[0].p_state_idx(),
+            ctx_ibc.cu_skip_flag[0].p_state_idx()
         );
         assert!(intra.bits() > 0.0 && ibc.bits() > 0.0);
     }
@@ -15161,7 +15311,7 @@ mod tests {
         );
         // One context-coded palette_mode_flag = 1 was spent, and the palette is
         // a single signaled entry, so the payload is tiny but non-empty.
-        assert_ne!(ictx.palette_mode_flag.p_state_idx, before.p_state_idx);
+        assert_ne!(ictx.palette_mode_flag.p_state_idx(), before.p_state_idx());
         assert!(est.bits() > 0.0);
     }
 

@@ -26,7 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-//! SSE4.1 kernels for inter prediction: fractional-sample interpolation and
+//! AVX2 and SSE4.1 kernels for inter prediction: fractional-sample interpolation and
 //! the sum of absolute differences. They compute exactly what the scalar
 //! code in [`crate::motion`] does; the tests there hold them to it.
 
@@ -279,4 +279,230 @@ pub(crate) fn sad_sse41(
     let acc = _mm_add_epi32(acc, _mm_shuffle_epi32::<0b01_00_11_10>(acc));
     let acc = _mm_add_epi32(acc, _mm_shuffle_epi32::<0b00_00_00_01>(acc));
     _mm_cvtsi128_si32(acc) as u32
+}
+
+/// Filter full 16-sample groups. Each AVX lane splits into two four-sample
+/// sums, so lane-local packing restores raster order with no permutation.
+/// `None` leaves uncentred intermediates for the following vertical pass.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_pass<const N: usize>(
+    src: *const i16,
+    stride: usize,
+    step: usize,
+    taps: &[i32; N],
+    w: usize,
+    h: usize,
+    pre_shift: u32,
+    bit_depth: u8,
+    rounding: Option<Rounding>,
+    dst: *mut i16,
+) {
+    let pre = _mm_cvtsi32_si128(pre_shift as i32);
+    let weight = match rounding {
+        Some(Rounding::Samples(weight)) => weight,
+        _ => Weight::UNIT,
+    };
+    let log2_wd = weight.log2_denom + 14 - u32::from(bit_depth);
+    let post = _mm_cvtsi32_si128(log2_wd as i32);
+    let mul = _mm256_set1_epi32(weight.w);
+    let offset = _mm256_set1_epi32(weight.offset);
+    let round = _mm256_set1_epi32(1 << (log2_wd - 1));
+    let max = _mm256_set1_epi16(((1 << bit_depth) - 1) as i16);
+    let centre = _mm256_set1_epi32(if rounding.is_some() { MID_OFFSET } else { 0 });
+    for r in 0..h {
+        for c in (0..w).step_by(16) {
+            let mut lo = _mm256_setzero_si256();
+            let mut hi = _mm256_setzero_si256();
+            // SAFETY: each tap covers 16 samples in the caller's window,
+            // including the N - 1 extra columns or rows in the filter direction.
+            let base = unsafe { src.add(r * stride + c) };
+            for i in (0..N).step_by(2) {
+                let pair = _mm256_set1_epi32((taps[i + 1] << 16) | i32::from(taps[i] as u16));
+                let (a, b) = unsafe {
+                    (
+                        _mm256_loadu_si256(base.add(i * step).cast()),
+                        _mm256_loadu_si256(base.add((i + 1) * step).cast()),
+                    )
+                };
+                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), pair));
+                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), pair));
+            }
+            let lo = _mm256_sra_epi32(lo, pre);
+            let hi = _mm256_sra_epi32(hi, pre);
+            let packed = if let Some(Rounding::Samples(_)) = rounding {
+                let apply = |v| {
+                    let v = _mm256_add_epi32(_mm256_mullo_epi32(v, mul), round);
+                    _mm256_add_epi32(_mm256_sra_epi32(v, post), offset)
+                };
+                _mm256_min_epu16(_mm256_packus_epi32(apply(lo), apply(hi)), max)
+            } else {
+                _mm256_packs_epi32(_mm256_sub_epi32(lo, centre), _mm256_sub_epi32(hi, centre))
+            };
+            // SAFETY: 16 divides the output width and dst holds w * h samples.
+            unsafe { _mm256_storeu_si256(dst.add(r * w + c).cast(), packed) };
+        }
+    }
+}
+
+/// AVX2 interpolation for complete 16-sample groups.
+///
+/// # Safety
+///
+/// AVX2 is available, `w` is a multiple of 16, `N` is 4 or 8, and `out`
+/// holds `w * h` samples. The window at row stride `stride` covers the
+/// block and `N - 1` extra samples in each filtered direction.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn interpolate_avx2<const N: usize>(
+    window: &[u16],
+    stride: usize,
+    horizontal: Option<&[i32; N]>,
+    vertical: Option<&[i32; N]>,
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    rounding: Rounding,
+    out: &mut [u16],
+    rows: &mut Vec<i16>,
+) {
+    debug_assert!(w.is_multiple_of(16) && out.len() >= w * h && N.is_multiple_of(2));
+    let shift = u32::from(bit_depth) - 8;
+    let win = window.as_ptr().cast::<i16>();
+    let dst = out.as_mut_ptr().cast::<i16>();
+    // SAFETY: dispatch verifies the filter margins and output size. In
+    // the two-pass case, rows holds all h + N - 1 horizontal results.
+    unsafe {
+        let (src, stride, step, taps, pre) = match (horizontal, vertical) {
+            (Some(fh), None) => (win, stride, 1, fh, shift),
+            (None, Some(fv)) => (win, stride, stride, fv, shift),
+            (Some(fh), Some(fv)) => {
+                let wh = h + N - 1;
+                rows.resize(w * wh, 0);
+                filter_pass(
+                    win,
+                    stride,
+                    1,
+                    fh,
+                    w,
+                    wh,
+                    shift,
+                    bit_depth,
+                    None,
+                    rows.as_mut_ptr(),
+                );
+                (rows.as_ptr(), w, w, fv, 6)
+            }
+            (None, None) => unreachable!("a whole-sample block is not filtered"),
+        };
+        filter_pass(
+            src,
+            stride,
+            step,
+            taps,
+            w,
+            h,
+            pre,
+            bit_depth,
+            Some(rounding),
+            dst,
+        );
+    }
+}
+
+/// Bi-prediction from signed 14-bit intermediates. The output clamp permits
+/// signed saturation both before and after adding the rounding bias. Negative
+/// overflow stays negative after bias, and `32767 >> shift` is the maximum sample.
+///
+/// # Safety
+///
+/// AVX2 is available and the three slices have the same length.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn bi_average_avx2(a: &[u16], b: &[u16], bit_depth: u8, out: &mut [u16]) {
+    debug_assert!(a.len() == out.len() && b.len() == out.len());
+    let shift = 15 - i32::from(bit_depth);
+    let bias = _mm256_set1_epi16(((1 << (shift - 1)) + 2 * MID_OFFSET) as i16);
+    let down = _mm_cvtsi32_si128(shift);
+    let whole = out.len() & !15;
+    for c in (0..whole).step_by(16) {
+        // SAFETY: the three runs have the same length and c + 16 <= whole.
+        unsafe {
+            let p = _mm256_loadu_si256(a.as_ptr().add(c).cast());
+            let q = _mm256_loadu_si256(b.as_ptr().add(c).cast());
+            let biased = _mm256_adds_epi16(_mm256_adds_epi16(p, q), bias);
+            let v = _mm256_srl_epi16(_mm256_max_epi16(biased, _mm256_setzero_si256()), down);
+            _mm256_storeu_si256(out.as_mut_ptr().add(c).cast(), v);
+        }
+    }
+    crate::motion::bi_average_scalar(&a[whole..], &b[whole..], bit_depth, &mut out[whole..]);
+}
+
+/// Strided SAD of 8–12 bit samples.
+///
+/// # Safety
+///
+/// AVX2 is available, `w` is a multiple of 16 and both runs hold `h` rows
+/// of `w` samples at their respective strides.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn sad_avx2(
+    a: &[u16],
+    a_stride: usize,
+    b: &[u16],
+    b_stride: usize,
+    w: usize,
+    h: usize,
+) -> u32 {
+    debug_assert!(w.is_multiple_of(16) && h > 0);
+    debug_assert!(a.len() >= (h - 1) * a_stride + w && b.len() >= (h - 1) * b_stride + w);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_si256();
+    for r in 0..h {
+        for c in (0..w).step_by(16) {
+            // SAFETY: both runs hold h rows of w samples. The difference
+            // fits a signed word and the pairwise sums accumulate in i32.
+            unsafe {
+                let va = _mm256_loadu_si256(a.as_ptr().add(r * a_stride + c).cast());
+                let vb = _mm256_loadu_si256(b.as_ptr().add(r * b_stride + c).cast());
+                let d = _mm256_abs_epi16(_mm256_sub_epi16(va, vb));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(d, ones));
+            }
+        }
+    }
+    let acc = _mm_add_epi32(
+        _mm256_castsi256_si128(acc),
+        _mm256_extracti128_si256::<1>(acc),
+    );
+    let acc = _mm_add_epi32(acc, _mm_shuffle_epi32::<0b01_00_11_10>(acc));
+    let acc = _mm_add_epi32(acc, _mm_shuffle_epi32::<0b00_00_00_01>(acc));
+    _mm_cvtsi128_si32(acc) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bi_average_matches_every_signed_intermediate_sum() {
+        // Include signed overflow in both directions and a partial last vector.
+        let (a, b): (Vec<_>, Vec<_>) = (-65536i32..=65534)
+            .map(|sum| ((sum >> 1) as u16, ((sum + 1) >> 1) as u16))
+            .unzip();
+        let mut expected = vec![0; a.len()];
+        let mut got = vec![0; a.len()];
+        for depth in [8, 10, 12] {
+            crate::motion::bi_average_scalar(&a, &b, depth, &mut expected);
+            if std::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 is present, and all slices have equal length.
+                unsafe { bi_average_sse41(&a, &b, depth, &mut got) };
+                assert_eq!(got, expected);
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                got.fill(u16::MAX);
+                // SAFETY: AVX2 is present, and all slices have equal length.
+                unsafe { bi_average_avx2(&a, &b, depth, &mut got) };
+                assert_eq!(got, expected);
+            }
+        }
+    }
 }

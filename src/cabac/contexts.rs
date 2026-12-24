@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn intra_mode_contexts() {
         let ictx = IntraModeContexts::init_islice(26);
-        assert!(ictx.prev_intra_luma_pred_flag.p_state_idx < 64);
-        assert!(ictx.intra_chroma_pred_mode.p_state_idx < 64);
+        assert!(ictx.prev_intra_luma_pred_flag.p_state_idx() < 64);
+        assert!(ictx.intra_chroma_pred_mode.p_state_idx() < 64);
     }
 }
