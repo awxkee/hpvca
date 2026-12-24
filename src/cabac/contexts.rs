@@ -96,6 +96,9 @@ pub(crate) struct ContextSet {
     /// sig_coeff_flag with one dedicated context (luma 42, chroma 43) instead
     /// of the position-dependent ones.
     pub(crate) transform_skip_context: bool,
+    /// An inter CU's transform tree starts with `split_transform_flag`
+    /// (`max_transform_hierarchy_depth_inter` 1).
+    pub(crate) inter_transform_flag: bool,
     /// Whether every CU of the picture is transquant-bypass (lossless), the
     /// other half of the single-context condition above.
     pub(crate) transquant_bypass: bool,
@@ -238,6 +241,7 @@ impl ContextSet {
             transform_skip_flag: arr([139, 139], qp),
             transform_skip_enabled: false,
             transform_skip_context: false,
+            inter_transform_flag: false,
             transquant_bypass: false,
             log2_res_scale_abs_plus1: arr([154; 8], qp),
             res_scale_sign_flag: arr([154; 2], qp),
@@ -313,6 +317,7 @@ impl ContextSet {
             transform_skip_flag: arr([139, 139], qp),
             transform_skip_enabled: false,
             transform_skip_context: false,
+            inter_transform_flag: false,
             transquant_bypass: false,
             log2_res_scale_abs_plus1: arr([154; 8], qp),
             res_scale_sign_flag: arr([154; 2], qp),
@@ -415,7 +420,7 @@ mod tests {
     #[test]
     fn intra_mode_contexts() {
         let ictx = IntraModeContexts::init_islice(26);
-        assert!(ictx.prev_intra_luma_pred_flag.p_state_idx < 64);
-        assert!(ictx.intra_chroma_pred_mode.p_state_idx < 64);
+        assert!(ictx.prev_intra_luma_pred_flag.p_state_idx() < 64);
+        assert!(ictx.intra_chroma_pred_mode.p_state_idx() < 64);
     }
 }

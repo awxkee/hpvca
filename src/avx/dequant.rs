@@ -226,6 +226,9 @@ mod tests {
 
     #[test]
     fn dequantize_scaled_avx2_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
         for n in [8usize, 16, 32] {
             for bit_depth in [8u8, 10, 12] {
                 let max_qp = 51 + 6 * (bit_depth - 8);

@@ -31,159 +31,85 @@ use core::arch::aarch64::*;
 
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn satd_neon(orig: &[u16], pred: &[u16], n: usize) -> u32 {
-    assert!(matches!(n, 4 | 8 | 16 | 32));
-    assert!(orig.len() >= n * n && pred.len() >= n * n);
-    let orig = &orig[..n * n];
-    let pred = &pred[..n * n];
-    debug_assert!(orig[..n * n].iter().all(|&sample| sample <= 4095));
-    debug_assert!(pred[..n * n].iter().all(|&sample| sample <= 4095));
+    match n {
+        4 => satd_n::<4>(orig, pred),
+        8 => satd_n::<8>(orig, pred),
+        16 => satd_n::<16>(orig, pred),
+        32 => satd_n::<32>(orig, pred),
+        _ => panic!("unsupported SATD block size {n}"),
+    }
+}
 
-    if n == 4 {
-        return satd_4x4(orig, pred);
+#[inline]
+#[target_feature(enable = "neon")]
+fn difference(orig: &[u16; 8], pred: &[u16; 8]) -> int16x8_t {
+    // SAFETY: both arrays hold one full vector.
+    unsafe {
+        vreinterpretq_s16_u16(vsubq_u16(
+            vld1q_u16(orig.as_ptr()),
+            vld1q_u16(pred.as_ptr()),
+        ))
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn satd_n<const N: usize>(orig: &[u16], pred: &[u16]) -> u32 {
+    let orig = &orig[..N * N];
+    let pred = &pred[..N * N];
+    debug_assert!(orig.iter().all(|&sample| sample <= 4095));
+    debug_assert!(pred.iter().all(|&sample| sample <= 4095));
+    let orig = orig.as_chunks::<8>().0;
+    let pred = pred.as_chunks::<8>().0;
+
+    if N == 4 {
+        // Pack rows 0/1 and 2/3 together for the first vertical stage.
+        let top = difference(&orig[0], &pred[0]);
+        let bottom = difference(&orig[1], &pred[1]);
+        let sum = vreinterpretq_s64_s16(vaddq_s16(top, bottom));
+        let diff = vreinterpretq_s64_s16(vsubq_s16(top, bottom));
+        let even = vreinterpretq_s16_s64(vzip1q_s64(sum, diff));
+        let odd = vreinterpretq_s16_s64(vzip2q_s64(sum, diff));
+        return vaddlvq_u16(finish_satd(even, odd));
     }
 
-    let mut total = 0u32;
-    for (orig_band, pred_band) in orig.chunks_exact(n * 4).zip(pred.chunks_exact(n * 4)) {
-        for bx in (0..n).step_by(8) {
-            total += satd_4x8(orig_band, pred_band, n, bx);
+    let stride = N / 8;
+    let mut total = vdupq_n_u32(0);
+    for (o, p) in orig
+        .chunks_exact(4 * stride)
+        .zip(pred.chunks_exact(4 * stride))
+    {
+        for i in 0..stride {
+            // Transform two independent 4×4 tiles in the low and high halves.
+            let r0 = difference(&o[i], &p[i]);
+            let r1 = difference(&o[i + stride], &p[i + stride]);
+            let r2 = difference(&o[i + 2 * stride], &p[i + 2 * stride]);
+            let r3 = difference(&o[i + 3 * stride], &p[i + 3 * stride]);
+            let sum = finish_satd(vaddq_s16(r0, r2), vaddq_s16(r1, r3));
+            let diff = finish_satd(vsubq_s16(r0, r2), vsubq_s16(r1, r3));
+            // Each lane is at most 2 × 32760, so widen after the addition.
+            total = vpadalq_u16(total, vaddq_u16(sum, diff));
         }
     }
-    total
-}
-
-/// Two independent four-point butterflies packed into the low/high 64-bit
-/// halves. Horizontal 12-bit differences remain within i16 after this pass.
-#[inline]
-#[target_feature(enable = "neon")]
-fn hadamard4x2_s16(row: int16x8_t) -> int16x8_t {
-    let opposite = vreinterpretq_s16_s32(vrev64q_s32(vreinterpretq_s32_s16(row)));
-    let pair_add = vaddq_s16(row, opposite);
-    let pair_sub = vsubq_s16(row, opposite);
-    let butterfly = vreinterpretq_s16_s32(vtrn1q_s32(
-        vreinterpretq_s32_s16(pair_add),
-        vreinterpretq_s32_s16(pair_sub),
-    ));
-    let adjacent = vrev32q_s16(butterfly);
-    vtrn1q_s16(
-        vaddq_s16(butterfly, adjacent),
-        vsubq_s16(butterfly, adjacent),
-    )
+    vaddvq_u32(total)
 }
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn transpose4x2_s16(rows: [int16x8_t; 4]) -> [int16x8_t; 4] {
-    let t0 = vtrnq_s16(rows[0], rows[1]);
-    let t1 = vtrnq_s16(rows[2], rows[3]);
-    let even = vtrnq_s32(vreinterpretq_s32_s16(t0.0), vreinterpretq_s32_s16(t1.0));
-    let odd = vtrnq_s32(vreinterpretq_s32_s16(t0.1), vreinterpretq_s32_s16(t1.1));
-    [
-        vreinterpretq_s16_s32(even.0),
-        vreinterpretq_s16_s32(odd.0),
-        vreinterpretq_s16_s32(even.1),
-        vreinterpretq_s16_s32(odd.1),
-    ]
-}
+fn finish_satd(even: int16x8_t, odd: int16x8_t) -> uint16x8_t {
+    // Finish the vertical Hadamard, then align columns (0, 1) with (2, 3)
+    // for the first horizontal butterfly. Its outputs still fit in i16
+    // for 12-bit samples (8 × 4095 = 32760).
+    let sum = vreinterpretq_s32_s16(vaddq_s16(even, odd));
+    let diff = vreinterpretq_s32_s16(vsubq_s16(even, odd));
+    let left = vreinterpretq_s16_s32(vtrn1q_s32(sum, diff));
+    let right = vreinterpretq_s16_s32(vtrn2q_s32(sum, diff));
+    let add = vabsq_s16(vaddq_s16(left, right));
+    let sub = vabdq_s16(left, right);
 
-#[inline]
-#[target_feature(enable = "neon")]
-fn hadamard4(row: int32x4_t) -> int32x4_t {
-    let lo = vget_low_s32(row);
-    let hi = vget_high_s32(row);
-    let pair_add = vadd_s32(lo, hi);
-    let pair_sub = vsub_s32(lo, hi);
-
-    let add_sum = vpadd_s32(pair_add, pair_add);
-    let add_difference = vsub_s32(pair_add, vrev64_s32(pair_add));
-    let sub_sum = vpadd_s32(pair_sub, pair_sub);
-    let sub_difference = vsub_s32(pair_sub, vrev64_s32(pair_sub));
-    vcombine_s32(
-        vzip1_s32(add_sum, add_difference),
-        vzip1_s32(sub_sum, sub_difference),
-    )
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-fn transpose4(rows: [int32x4_t; 4]) -> [int32x4_t; 4] {
-    let t0 = vtrnq_s32(rows[0], rows[1]);
-    let t1 = vtrnq_s32(rows[2], rows[3]);
-    [
-        vreinterpretq_s32_s64(vtrn1q_s64(
-            vreinterpretq_s64_s32(t0.0),
-            vreinterpretq_s64_s32(t1.0),
-        )),
-        vreinterpretq_s32_s64(vtrn1q_s64(
-            vreinterpretq_s64_s32(t0.1),
-            vreinterpretq_s64_s32(t1.1),
-        )),
-        vreinterpretq_s32_s64(vtrn2q_s64(
-            vreinterpretq_s64_s32(t0.0),
-            vreinterpretq_s64_s32(t1.0),
-        )),
-        vreinterpretq_s32_s64(vtrn2q_s64(
-            vreinterpretq_s64_s32(t0.1),
-            vreinterpretq_s64_s32(t1.1),
-        )),
-    ]
-}
-
-#[target_feature(enable = "neon")]
-fn satd_4x4(orig: &[u16], pred: &[u16]) -> u32 {
-    let mut rows = [vdupq_n_s32(0); 4];
-    let (orig_rows, orig_remainder) = orig.as_chunks::<4>();
-    let (pred_rows, pred_remainder) = pred.as_chunks::<4>();
-    debug_assert!(orig_remainder.is_empty() && pred_remainder.is_empty());
-    for ((orig_row, pred_row), dst) in orig_rows.iter().zip(pred_rows).zip(&mut rows) {
-        let o16 = unsafe { vld1_u16(orig_row.as_ptr()) };
-        let p16 = unsafe { vld1_u16(pred_row.as_ptr()) };
-        let difference = vreinterpretq_s32_u32(vsubl_u16(o16, p16));
-        *dst = hadamard4(difference);
-    }
-
-    // The second separable transform operates on columns. Transposing turns
-    // those columns into SIMD rows and avoids scalar lane extraction.
-    let rows = transpose4(rows);
-    let mut coefficients = vdupq_n_u32(0);
-    for row in rows {
-        coefficients = vaddq_u32(
-            coefficients,
-            vreinterpretq_u32_s32(vabsq_s32(hadamard4(row))),
-        );
-    }
-    (vaddvq_u32(coefficients) + 1) >> 1
-}
-
-#[target_feature(enable = "neon")]
-fn satd_4x8(orig: &[u16], pred: &[u16], stride: usize, column: usize) -> u32 {
-    let mut rows = [vdupq_n_s16(0); 4];
-    for ((orig_row, pred_row), dst) in orig
-        .chunks_exact(stride)
-        .zip(pred.chunks_exact(stride))
-        .zip(&mut rows)
-    {
-        let orig_chunk = &orig_row[column..].as_chunks::<8>().0[0];
-        let pred_chunk = &pred_row[column..].as_chunks::<8>().0[0];
-        let o16 = unsafe { vld1q_u16(orig_chunk.as_ptr()) };
-        let p16 = unsafe { vld1q_u16(pred_chunk.as_ptr()) };
-        let difference = vreinterpretq_s16_u16(vsubq_u16(o16, p16));
-        *dst = hadamard4x2_s16(difference);
-    }
-
-    let columns = transpose4x2_s16(rows);
-    let mut first = vdupq_n_u32(0);
-    let mut second = vdupq_n_u32(0);
-    for column in columns {
-        first = vaddq_u32(
-            first,
-            vreinterpretq_u32_s32(vabsq_s32(hadamard4(vmovl_s16(vget_low_s16(column))))),
-        );
-        second = vaddq_u32(
-            second,
-            vreinterpretq_u32_s32(vabsq_s32(hadamard4(vmovl_s16(vget_high_s16(column))))),
-        );
-    }
-    ((vaddvq_u32(first) + 1) >> 1) + ((vaddvq_u32(second) + 1) >> 1)
+    // Fold the final butterfly and SATD normalization together. Each pair
+    // contributes (|a + b| + |a - b|) / 2 = max(|a|, |b|) exactly.
+    vreinterpretq_u16_s16(vpmaxq_s16(add, sub))
 }
 
 #[cfg(test)]
@@ -191,23 +117,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn satd_neon_maximum_lane_sum() {
+        // The even columns maximize the vertical sum and the odd columns
+        // maximize the difference. One lane reaches 65520 before widening.
+        for n in [4, 8, 16, 32] {
+            let orig: [u16; 1024] =
+                std::array::from_fn(|i| if i / n % 4 < 2 || i % 2 == 0 { 4095 } else { 0 });
+            let pred = orig.map(|v| 4095 - v);
+            let scalar = crate::cost::satd_scalar(&orig, &pred, n);
+            assert_eq!(unsafe { satd_neon(&orig, &pred, n) }, scalar);
+            assert_eq!(unsafe { satd_neon(&pred, &orig, n) }, scalar);
+        }
+    }
+
+    #[test]
     fn satd_neon_matches_scalar() {
         let mut orig = [0u16; 1024];
         let mut pred = [0u16; 1024];
         for seed in 0..32u32 {
             let mut state = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+            let mask = [4095, 255, 1023][seed as usize % 3];
             for (index, (orig, pred)) in orig.iter_mut().zip(&mut pred).enumerate() {
                 state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
                 *orig = if seed == 0 {
                     4095
                 } else {
-                    ((state >> 16) & 4095) as u16
+                    ((state >> 16) & mask) as u16
                 };
                 state ^= (index as u32).wrapping_mul(277_803_737);
                 *pred = if seed == 0 {
                     0
                 } else {
-                    ((state >> 12) & 4095) as u16
+                    ((state >> 12) & mask) as u16
                 };
             }
             for n in [4, 8, 16, 32] {

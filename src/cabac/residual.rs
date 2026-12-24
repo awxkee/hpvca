@@ -254,10 +254,13 @@ fn write_residual<W: CabacWriter>(
     // this scan order; `scan[p]` maps a scan position back to (row, col).
     let scan = crate::dct::coeff_scan(log2_ts, scan_idx);
 
-    let last_scan_pos = match coeffs[..n_coeffs].iter().rposition(|&c| c != 0) {
-        Some(p) => p,
-        None => return, // CBF=0 handled by caller
+    // Skip whole zero groups before locating the last coefficient.
+    let (groups, _) = coeffs[..n_coeffs].as_chunks::<16>();
+    let Some(last_sb) = groups.iter().rposition(|group| *group != [0; 16]) else {
+        return; // CBF=0 handled by caller
     };
+    let last = groups[last_sb].iter().rposition(|&v| v != 0).unwrap();
+    let last_scan_pos = last_sb * 16 + last;
 
     // transform_skip_flag (§7.3.8.11): present for every 4×4 TB once the PPS
     // enables the tool. `transform_skip_enabled` is only ever set for lossy
@@ -267,6 +270,7 @@ fn write_residual<W: CabacWriter>(
     // sig_coeff_flag of a transform-skipped or transquant-bypass TB uses one
     // dedicated context.
     let single_sig_ctx = ctx.transform_skip_context && (transform_skip || ctx.transquant_bypass);
+    let sig_contexts = sig_coeff_contexts(log2_ts, scan_idx, is_luma, single_sig_ctx);
     if ctx.transform_skip_enabled && log2_ts == 2 {
         enc.encode_bin(
             transform_skip as u8,
@@ -289,7 +293,6 @@ fn write_residual<W: CabacWriter>(
     let tu_side = 1usize << log2_ts;
     let sb_side = (tu_side / 4).max(1);
     let num_sb = sb_side * sb_side;
-    let last_sb = last_scan_pos / 16;
 
     // Sub-block scan over the sb_side×sb_side grid (same scanIdx as coefficients).
     let sb_scan = crate::dct::sb_scan_for(log2_ts, scan_idx);
@@ -301,130 +304,92 @@ fn write_residual<W: CabacWriter>(
     let mut csbf_storage = [0u8; 64];
     let csbf_neighbors = &mut csbf_storage[..num_sb];
 
-    // Helper: TU-position (col,row) for an absolute scan position.
-    let pos_of = |abs_pos: usize| -> (usize, usize) {
-        let (r, c) = scan[abs_pos];
-        (c, r) // (xc, yc)
-    };
-
-    // Level-coding carry state across sub-blocks (libde265 c1 / first_subblock).
-    let mut level_state = LevelState {
-        c1: 1,
-        first_subblock: true,
-    };
-
-    // Walk sub-blocks from the last-significant sub-block down to DC (matches
-    // HEVC §7.3.8.11: for(i = lastSubBlock; i >= 0; i--)). Sub-blocks above the
-    // last one are not present in the bitstream at all.
+    let mut prev_greater1 = false;
     for sb in (0..=last_sb).rev() {
-        let sb_start = sb * 16;
+        let group = &groups[sb];
         let (sbx, sby) = sb_scan[sb];
         let sb_grid = sbx + sby * sb_side;
-        let has_nonzero = coeffs[sb_start..(sb_start + 16).min(n_coeffs)]
-            .iter()
-            .any(|&c| c != 0);
-
-        let sub_block_coded;
-        let mut infer_dc = false;
-        if sb != 0 && sb != last_sb {
-            // coded_sub_block_flag is explicitly coded; ctx from neighbor code.
-            let nb = csbf_neighbors[sb_grid];
-            let ctx_inc = (nb > 0) as usize;
-            let cg_ctx = if is_luma { ctx_inc } else { 2 + ctx_inc };
-            enc.encode_bin(has_nonzero as u8, &mut ctx.coded_sub_block_flag[cg_ctx]);
-            sub_block_coded = has_nonzero;
-            infer_dc = true;
-        } else {
-            // first (DC) and last sub-blocks are always coded
-            sub_block_coded = sb == 0 || sb == last_sb;
-        }
-
-        if sub_block_coded {
-            // Mark neighbors: left learns its right is coded; top learns its bottom is.
-            if sbx > 0 {
-                csbf_neighbors[(sbx - 1) + sby * sb_side] |= 1;
-            }
-            if sby > 0 {
-                csbf_neighbors[sbx + (sby - 1) * sb_side] |= 2;
-            }
-        }
-        if !sub_block_coded {
-            continue;
-        }
-
         let prev_csbf = csbf_neighbors[sb_grid];
-        let scan_top = if sb == last_sb {
-            last_scan_pos % 16
+
+        // The DC and last groups are always coded. Only explicitly coded
+        // groups can infer their DC coefficient from the other flags.
+        let explicit = sb != 0 && sb != last_sb;
+        if explicit {
+            let coded = *group != [0; 16];
+            let cg_ctx = 2 * usize::from(!is_luma) + usize::from(prev_csbf != 0);
+            enc.encode_bin(coded as u8, &mut ctx.coded_sub_block_flag[cg_ctx]);
+            if !coded {
+                continue;
+            }
+        }
+        if sbx > 0 {
+            csbf_neighbors[sb_grid - 1] |= 1;
+        }
+        if sby > 0 {
+            csbf_neighbors[sb_grid - sb_side] |= 2;
+        }
+
+        // Pack significant levels in reverse scan order as we emit their
+        // flags. The last coefficient of the TU is known to be significant.
+        let sig_ctx = sig_contexts.group(sb, prev_csbf);
+        let mut levels = [0i16; 16];
+        let mut len = 0;
+        let mut mask = 0u16;
+        let end = if sb == last_sb {
+            levels[0] = group[last];
+            len = 1;
+            mask = 1;
+            last
         } else {
-            15
+            16
         };
-
-        // A sub-block holds at most 16 coefficients, so the significant-position
-        // list lives on the stack instead of a per-sub-block heap allocation.
-        let mut sig_positions = [0usize; 16];
-        let mut sig_len = 0usize;
-        let mut any_sig_in_sb = false;
-
-        // For the last sub-block, the top position is the known last coeff.
-        // We process from scan_top down. For positions n=scan_top..1 we code/derive
-        // sig flags; position 0 (sub-block DC) may be inferred.
-        let start = scan_top;
-        for k in (0..=start).rev() {
-            let abs_pos = sb_start + k;
-            if abs_pos >= n_coeffs {
-                continue;
+        for k in (0..end).rev() {
+            let level = group[k];
+            let sig = u8::from(level != 0);
+            if !(k == 0 && explicit && len == 0) {
+                enc.encode_bin(sig, &mut ctx.sig_coeff_flag[sig_ctx[k] as usize]);
             }
-
-            // Last coefficient of the whole TU: known significant, not coded here.
-            if sb == last_sb && k == scan_top {
-                sig_positions[sig_len] = abs_pos;
-                sig_len += 1;
-                any_sig_in_sb = true;
-                continue;
-            }
-
-            // Sub-block DC inference: when this sub-block's csbf was explicitly
-            // coded (infer_dc) and nothing else in it was significant, k==0 is
-            // inferred significant and its flag is NOT coded.
-            if k == 0 && infer_dc && !any_sig_in_sb {
-                sig_positions[sig_len] = abs_pos;
-                sig_len += 1;
-                any_sig_in_sb = true;
-                continue;
-            }
-
-            let (xc, yc) = pos_of(abs_pos);
-            let ci = if single_sig_ctx {
-                single_sig_coeff_ctx(is_luma)
-            } else {
-                sig_coeff_ctx(xc, yc, prev_csbf, log2_ts, scan_idx, is_luma)
-                    .min(ctx.sig_coeff_flag.len() - 1)
-            };
-            let is_sig = (coeffs[abs_pos] != 0) as u8;
-            enc.encode_bin(is_sig, &mut ctx.sig_coeff_flag[ci]);
-            if is_sig != 0 {
-                sig_positions[sig_len] = abs_pos;
-                sig_len += 1;
-                any_sig_in_sb = true;
-            }
+            mask = (mask << 1) | u16::from(sig);
+            // A zero leaves the slot available for the next coefficient.
+            levels[len] = level;
+            len += usize::from(sig);
         }
-
-        if sig_len == 0 {
-            continue;
+        if len != 0 {
+            encode_coeff_levels(
+                enc,
+                ctx,
+                &levels[..len],
+                mask,
+                sb,
+                is_luma,
+                sign_data_hiding,
+                transform_skip,
+                &mut prev_greater1,
+            );
         }
-        // sig_positions[..sig_len] are in high→low scan order already.
-        encode_coeff_levels(
-            enc,
-            ctx,
-            coeffs,
-            &sig_positions[..sig_len],
-            sb,
-            is_luma,
-            sign_data_hiding,
-            transform_skip,
-            &mut level_state,
-        );
     }
+}
+
+/// Last-position prefix model shared by residual coding and frozen RDOQ.
+#[inline]
+pub(crate) fn last_sig_context(log2_size: u32, is_luma: bool) -> (usize, usize) {
+    if is_luma {
+        let off = 3 * (log2_size - 2) + ((log2_size - 1) >> 2);
+        let shift = (log2_size + 1) >> 2;
+        (off as usize, shift as usize)
+    } else {
+        (15usize, (log2_size - 2) as usize)
+    }
+}
+
+/// The prefix signals a group, then a fixed-length suffix selects the position.
+#[inline]
+pub(crate) fn last_sig_group(value: usize) -> u32 {
+    static G_GROUP_IDX: [u32; 32] = [
+        0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9,
+        9, 9,
+    ];
+    G_GROUP_IDX[value]
 }
 
 /// Encode last_significant_coeff_x/y prefix using ffmpeg's exact formula.
@@ -440,32 +405,18 @@ fn encode_last_sig<W: CabacWriter>(
     log2_size: u32,
     is_luma: bool,
 ) {
-    let (ctx_offset, ctx_shift) = if is_luma {
-        let off = 3 * (log2_size - 2) + ((log2_size - 1) >> 2);
-        let shift = (log2_size + 1) >> 2;
-        (off as usize, shift as usize)
-    } else {
-        (15usize, (log2_size - 2) as usize)
-    };
-
-    // HEVC last-significant-coeff binarization tables (group index per coordinate,
-    // and the minimum coordinate in each group). The prefix is a truncated-unary
-    // code of the group index; the suffix is the offset within the group.
-    static G_GROUP_IDX: [u32; 32] = [
-        0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9,
-        9, 9,
-    ];
+    let (ctx_offset, ctx_shift) = last_sig_context(log2_size, is_luma);
     static G_MIN_IN_GROUP: [u32; 10] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24];
 
     let size = 1u32 << log2_size;
-    let max_group = G_GROUP_IDX[(size - 1) as usize];
+    let max_group = last_sig_group((size - 1) as usize);
 
     let encode_prefix = |enc: &mut W,
                          ctx_arr: &mut [super::engine::CtxModel],
                          v: u32,
                          ctx_offset: usize,
                          ctx_shift: usize| {
-        let group = G_GROUP_IDX[v as usize];
+        let group = last_sig_group(v as usize);
         let n = ctx_arr.len();
         for i in 0..group {
             let ci = (ctx_offset + (i as usize >> ctx_shift)).min(n - 1);
@@ -477,7 +428,7 @@ fn encode_last_sig<W: CabacWriter>(
         }
     };
     let encode_suffix = |enc: &mut W, v: u32| {
-        let group = G_GROUP_IDX[v as usize];
+        let group = last_sig_group(v as usize);
         if group > 3 {
             let suffix = v - G_MIN_IN_GROUP[group as usize];
             let nbits = (group - 2) / 2;
@@ -506,20 +457,20 @@ fn encode_last_sig<W: CabacWriter>(
     encode_suffix(enc, last_y);
 }
 
+/// The dedicated sig_coeff_flag context of transform-skipped / transquant-
+/// bypass TBs when `transform_skip_context_enabled_flag` is set
+/// (§9.3.4.2.5: sigCtx 42 for luma, 27 + 16 for chroma).
+#[inline]
+const fn single_sig_coeff_ctx(is_luma: bool) -> usize {
+    if is_luma { 42 } else { 43 }
+}
+
 /// sig_coeff_flag context increment — faithful port of libde265/zune logic.
 ///
 /// `xc,yc` are the coefficient's position within the whole TU. `prev_csbf` is the
 /// 2-bit neighbor code for this coefficient's sub-block (bit0 = right sub-block
 /// coded, bit1 = bottom sub-block coded). `scan_idx` is 0=diag, 1=horiz, 2=vert.
-/// The dedicated sig_coeff_flag context of transform-skipped / transquant-
-/// bypass TBs when `transform_skip_context_enabled_flag` is set
-/// (§9.3.4.2.5: sigCtx 42 for luma, 27 + 16 for chroma).
-#[inline]
-pub(crate) const fn single_sig_coeff_ctx(is_luma: bool) -> usize {
-    if is_luma { 42 } else { 43 }
-}
-
-pub(crate) fn sig_coeff_ctx(
+const fn sig_coeff_ctx(
     xc: usize,
     yc: usize,
     prev_csbf: u8,
@@ -598,105 +549,141 @@ pub(crate) fn sig_coeff_ctx(
     }
 }
 
-/// Per-TU state carried across sub-blocks for level coding.
-struct LevelState {
-    c1: i32, // greater1 carry (the libde265 `c1`)
-    first_subblock: bool,
+/// Significance contexts in scan order, indexed by whether the group
+/// contains DC and by the two coded-sub-block neighbor flags.
+pub(crate) struct SigCoeffContexts([[[u8; 16]; 4]; 2]);
+
+impl SigCoeffContexts {
+    const fn new(log2_ts: u32, scan_idx: u8, is_luma: bool) -> Self {
+        let mut table = [[[0; 16]; 4]; 2];
+        let mut other = 0;
+        while other < 2 {
+            // Away from the DC group only x and y modulo 4 matter. One
+            // group to its right represents all such groups.
+            let x0 = if log2_ts == 2 { 0 } else { other * 4 };
+            let mut prev = 0;
+            while prev < 4 {
+                let mut k = 0;
+                while k < 16 {
+                    let (row, col) = match scan_idx {
+                        1 => (k / 4, k % 4),
+                        2 => (k % 4, k / 4),
+                        _ => crate::dct::DIAG_SCAN_4X4[k],
+                    };
+                    let ci = sig_coeff_ctx(x0 + col, row, prev as u8, log2_ts, scan_idx, is_luma);
+                    // Preserve the clamp for the 4×4 bottom-right sentinel.
+                    table[other][prev][k] = if ci > 43 { 43 } else { ci as u8 };
+                    k += 1;
+                }
+                prev += 1;
+            }
+            other += 1;
+        }
+        Self(table)
+    }
+
+    #[inline]
+    pub(crate) fn group(&self, group: usize, prev_csbf: u8) -> &[u8; 16] {
+        &self.0[usize::from(group != 0)][prev_csbf as usize]
+    }
 }
 
+/// Resolve once per transform block for both CABAC coding and RDOQ.
 #[inline]
-fn sign_is_hidden(sig_pos: &[usize], enabled: bool) -> bool {
-    if !enabled {
-        return false;
+pub(crate) fn sig_coeff_contexts(
+    log2_ts: u32,
+    scan_idx: u8,
+    is_luma: bool,
+    single_sig_ctx: bool,
+) -> &'static SigCoeffContexts {
+    const fn scans(size: u32, luma: bool) -> [SigCoeffContexts; 3] {
+        [
+            SigCoeffContexts::new(size, 0, luma),
+            SigCoeffContexts::new(size, 1, luma),
+            SigCoeffContexts::new(size, 2, luma),
+        ]
     }
-    match (sig_pos.first(), sig_pos.last()) {
-        (Some(&last), Some(&first)) => last - first >= 4,
-        _ => false,
+    // 16×16 and 32×32 share all significance context rules.
+    static TABLES: [[[SigCoeffContexts; 3]; 3]; 2] = [
+        [scans(2, false), scans(3, false), scans(4, false)],
+        [scans(2, true), scans(3, true), scans(4, true)],
+    ];
+    static SINGLE: [SigCoeffContexts; 2] = [
+        SigCoeffContexts([[[single_sig_coeff_ctx(false) as u8; 16]; 4]; 2]),
+        SigCoeffContexts([[[single_sig_coeff_ctx(true) as u8; 16]; 4]; 2]),
+    ];
+    if single_sig_ctx {
+        &SINGLE[is_luma as usize]
+    } else {
+        &TABLES[is_luma as usize][(log2_ts - 2).min(2) as usize][scan_idx as usize]
     }
+}
+
+/// A span of at least four positions in a 16-coefficient group leaves
+/// at most eleven zeros outside the first and last significant levels.
+#[inline]
+fn sign_is_hidden(mask: u16, enabled: bool) -> bool {
+    enabled && mask.leading_zeros() + mask.trailing_zeros() <= 11
+}
+
+/// Context sets 0..3 are luma and 4..5 chroma. Within each pair the
+/// previous group's final c1 == 0 selects the second set.
+#[inline]
+pub(crate) fn level_context_set(sb: usize, is_luma: bool, prev_greater1: bool) -> usize {
+    let pair = if is_luma { 2 * usize::from(sb != 0) } else { 4 };
+    pair + usize::from(prev_greater1)
 }
 
 /// Encode coeff_abs_level_greater1, greater2, sign flags, and remaining levels
-/// for one sub-block. `sig_pos` is in high→low scan order. Mirrors libde265/zune
+/// for one sub-block. `levels` is in high→low scan order. Mirrors libde265/zune
 /// (and HM) exactly, including the cross-sub-block context carry.
 #[allow(clippy::too_many_arguments)]
 fn encode_coeff_levels<W: CabacWriter>(
     enc: &mut W,
     ctx: &mut ContextSet,
-    coeffs: &[i16],
-    sig_pos: &[usize],
+    levels: &[i16],
+    mask: u16,
     sb: usize,
     is_luma: bool,
     sign_data_hiding: bool,
     transform_skip: bool,
-    st: &mut LevelState,
+    prev_greater1: &mut bool,
 ) {
-    let n = sig_pos.len();
-    if n == 0 {
-        return;
+    let ctx_set = level_context_set(sb, is_luma, *prev_greater1);
+    let g1 = &mut ctx.coeff_abs_level_greater1.as_chunks_mut::<4>().0[ctx_set];
+
+    // Before the first level > 1, c1 counts from 1 up to 3. It is zero
+    // thereafter. Keep the flags to identify which levels need remainders.
+    let mut greater1 = 0u32;
+    for (c, &level) in levels.iter().take(8).enumerate() {
+        let gr1 = u8::from(level.unsigned_abs() > 1);
+        let c1 = if greater1 == 0 { (c + 1).min(3) } else { 0 };
+        enc.encode_bin(gr1, &mut g1[c1]);
+        greater1 |= u32::from(gr1) << c;
     }
+    *prev_greater1 = greater1 != 0;
 
-    // ctx_set: 0 for the DC sub-block or any chroma block, else 2; +1 if the
-    // previous sub-block ended with c1 == 0.
-    let mut ctx_set: i32 = if sb == 0 || !is_luma { 0 } else { 2 };
-    if st.c1 == 0 {
-        ctx_set += 1;
-    }
-    st.c1 = 1; // reset for this sub-block
-
-    let chroma_off = if is_luma { 0 } else { 16 };
-
-    // greater1 flags for up to the first 8 coefficients.
-    let last_g1 = n.min(8);
-    // n <= 16 (one sub-block), so these live on the stack.
-    let mut greater1_flags = [false; 16];
-    let mut first_g1_one: Option<usize> = None;
-    let mut has_max_base = [true; 16]; // coeff_has_max_base_level
-
-    for c in 0..last_g1 {
-        let abs_val = coeffs[sig_pos[c]].unsigned_abs() as i32;
-        let gr1 = abs_val > 1;
-        let g1ctx = if st.c1 >= 3 { 3 } else { st.c1 };
-        let ci = (ctx_set * 4 + g1ctx + chroma_off) as usize;
-        let ci = ci.min(ctx.coeff_abs_level_greater1.len() - 1);
-        enc.encode_bin(gr1 as u8, &mut ctx.coeff_abs_level_greater1[ci]);
-        greater1_flags[c] = gr1;
-        if gr1 {
-            st.c1 = 0;
-            if first_g1_one.is_none() {
-                first_g1_one = Some(c);
-            }
-        } else {
-            has_max_base[c] = false; // level is exactly 1
-            if st.c1 < 3 && st.c1 > 0 {
-                st.c1 += 1;
-            }
+    // Only the first greater1 level has a greater2 flag. If it is exactly
+    // two, this flag completes its magnitude and there is no remainder.
+    let first_g1_one = greater1.trailing_zeros() as usize;
+    if greater1 != 0 {
+        let gr2 = levels[first_g1_one].unsigned_abs() > 2;
+        enc.encode_bin(gr2 as u8, &mut ctx.coeff_abs_level_greater2[ctx_set]);
+        if !gr2 {
+            greater1 &= greater1 - 1;
         }
-    }
-    st.first_subblock = false;
-
-    // greater2: only for the first coeff whose greater1 == 1.
-    if let Some(c) = first_g1_one {
-        let abs_val = coeffs[sig_pos[c]].unsigned_abs() as i32;
-        let gr2 = abs_val > 2;
-        let ci2 = (ctx_set + if is_luma { 0 } else { 4 }) as usize;
-        let ci2 = ci2.min(ctx.coeff_abs_level_greater2.len() - 1);
-        enc.encode_bin(gr2 as u8, &mut ctx.coeff_abs_level_greater2[ci2]);
-        // If greater2 == 0, the level is fully determined (=2): no remaining.
-        has_max_base[c] = gr2;
     }
 
     // Signs are bypass-coded in high→low scan order. With sign-data hiding,
     // the sign of the first significant coefficient in scan order (the final
     // entry here) is inferred from the coefficient-group absolute-sum parity.
     // HEVC hides it only when lastSigScanPos - firstSigScanPos >= 4.
-    let hide_first_sign = sign_is_hidden(sig_pos, sign_data_hiding);
-    let explicit_signs = if hide_first_sign {
-        &sig_pos[..n - 1]
-    } else {
-        sig_pos
-    };
-    for &pos in explicit_signs {
-        enc.encode_bypass((coeffs[pos] < 0) as u8);
+    let signs = levels.len() - usize::from(sign_is_hidden(mask, sign_data_hiding));
+    let mut bypass_bits = signs as u32;
+    if !W::COUNT_BYPASS_ONLY {
+        for &level in &levels[..signs] {
+            enc.encode_bypass((level < 0) as u8);
+        }
     }
 
     // coeff_abs_level_remaining for every coeff whose level isn't fully determined.
@@ -716,25 +703,19 @@ fn encode_coeff_levels<W: CabacWriter>(
         0
     };
     let mut stat_pending = persistent;
-    for c in 0..n {
-        if !has_max_base[c] {
-            continue;
+    // From the ninth level onward there are no flags to code the magnitude.
+    let mut pending = greater1 | (((1u32 << levels.len()) - 1) & !0xff);
+    while pending != 0 {
+        let c = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        let base_level = 1 + u32::from(c < 8) + u32::from(c == first_g1_one);
+        let total = u32::from(levels[c].unsigned_abs());
+        let remaining = total - base_level;
+        if W::COUNT_BYPASS_ONLY {
+            bypass_bits += coeff_remaining_bin_count(remaining, rice);
+        } else {
+            encode_coeff_remaining(enc, remaining, rice);
         }
-        // base_level = 1 + greater1 + greater2 (the flags actually coded).
-        let g1 = if c < last_g1 {
-            greater1_flags[c] as i32
-        } else {
-            0
-        };
-        let g2 = if Some(c) == first_g1_one {
-            (coeffs[sig_pos[c]].unsigned_abs() as i32 > 2) as i32
-        } else {
-            0
-        };
-        let base_level = 1 + g1 + g2;
-        let abs_val = coeffs[sig_pos[c]].unsigned_abs() as i32;
-        let remaining = (abs_val - base_level).max(0) as u32;
-        encode_coeff_remaining(enc, remaining, rice);
         if stat_pending {
             // Exactly once per coefficient group, from the *remaining* value
             // (not the full level) and against the statistic's own current
@@ -750,13 +731,18 @@ fn encode_coeff_levels<W: CabacWriter>(
         }
         // Rice update: if (base_level + remaining) > 3<<rice, rice grows. The
         // clamp to 4 applies only without persistent adaptation.
-        let total = base_level + remaining as i32;
         if total > (3 << rice) {
             rice = if persistent {
                 (rice + 1).min(MAX_PERSISTENT_RICE)
             } else {
                 (rice + 1).min(4)
             };
+        }
+    }
+    if W::COUNT_BYPASS_ONLY {
+        // Keep the original f32 addition sequence across exponent changes.
+        for _ in 0..bypass_bits {
+            enc.encode_bypass(0);
         }
     }
 }
@@ -768,6 +754,19 @@ fn encode_coeff_levels<W: CabacWriter>(
 /// CABAC — 12-bit lossless residuals reach 4095 > 3 << 10. 16 also keeps
 /// `encode_coeff_remaining`'s shifts in range.
 pub(crate) const MAX_PERSISTENT_RICE: u32 = 16;
+
+/// Number of bypass bins in coeff_abs_level_remaining, including the
+/// terminating zero. Each extension above the short Rice codes adds one
+/// prefix bit and one suffix bit.
+#[inline]
+pub(crate) fn coeff_remaining_bin_count(value: u32, rice: u32) -> u32 {
+    let quotient = value >> rice;
+    if quotient < 4 {
+        quotient + 1 + rice
+    } else {
+        4 + 2 * (quotient - 2).ilog2() + rice
+    }
+}
 
 /// Bypass-coded coeff_abs_level_remaining using truncated Rice/Exp-Golomb.
 fn encode_coeff_remaining<W: CabacWriter>(enc: &mut W, value: u32, rice_k: u32) {
@@ -785,15 +784,8 @@ fn encode_coeff_remaining<W: CabacWriter>(enc: &mut W, value: u32, rice_k: u32) 
             enc.encode_bypass(((value >> i) & 1) as u8);
         }
     } else {
-        // Find prefix >= 4 such that base(prefix) <= value < base(prefix+1).
-        let mut p = 4u32;
-        loop {
-            let base_next = ((1u32 << (p + 1 - 3)) + 2) << rice_k;
-            if value < base_next {
-                break;
-            }
-            p += 1;
-        }
+        // The extension doubles its range with each additional prefix bit.
+        let p = ((value >> rice_k) - 2).ilog2() + 3;
         for _ in 0..p {
             enc.encode_bypass(1);
         }
@@ -810,6 +802,34 @@ fn encode_coeff_remaining<W: CabacWriter>(enc: &mut W, value: u32, rice_k: u32) 
 mod tests {
     use super::*;
     use crate::cabac::{CabacEncoder, ContextSet};
+
+    #[test]
+    fn significance_tables_match_every_coefficient_context() {
+        let max_ctx = ContextSet::init_islice(26).sig_coeff_flag.len() - 1;
+        for log2_ts in 2..=5 {
+            let max_scan = if log2_ts == 5 { 0 } else { 2 };
+            for scan_idx in 0..=max_scan {
+                let scan = crate::dct::coeff_scan(log2_ts, scan_idx);
+                for luma in [false, true] {
+                    let tables = sig_coeff_contexts(log2_ts, scan_idx, luma, false);
+                    let single = sig_coeff_contexts(log2_ts, scan_idx, luma, true);
+                    for prev in 0..4 {
+                        for (i, &(row, col)) in scan.iter().enumerate() {
+                            let expected = sig_coeff_ctx(col, row, prev, log2_ts, scan_idx, luma);
+                            assert_eq!(
+                                tables.group(i / 16, prev)[i % 16] as usize,
+                                expected.min(max_ctx)
+                            );
+                            assert_eq!(
+                                single.group(i / 16, prev)[i % 16] as usize,
+                                single_sig_coeff_ctx(luma)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn cross_comp_pred_binarization() {
@@ -888,6 +908,75 @@ mod tests {
     }
 
     #[test]
+    fn luma_residuals_leave_chroma_estimates_unchanged() {
+        // Chroma trials start from the CU's contexts, before the selected
+        // luma tree is emitted. Exercise shared arrays and both Rice banks.
+        let coeffs: [i16; 1024] = core::array::from_fn(|i| [0, -2, 1, 23][i % 4]);
+        for bypass in [false, true] {
+            let mut before = ContextSet::init_islice(26);
+            before.persistent_rice = true;
+            before.transquant_bypass = bypass;
+            before.transform_skip_enabled = !bypass;
+            before.transform_skip_context = true;
+            let mut after = before.clone();
+            for log2 in 2..=5 {
+                let ts = !bypass && log2 == 2;
+                advance_residual_contexts_ts(&mut after, &coeffs, log2, true, 0, !bypass, ts);
+            }
+            assert_eq!(&before.stat_coeff[2..], &after.stat_coeff[2..]);
+            let chroma_trace = |mut ctx: ContextSet| {
+                let mut sink = crate::cabac::CabacTracer::default();
+                for log2 in 2..=5 {
+                    let ts = !bypass && log2 == 2;
+                    encode_residual_ts(&mut sink, &mut ctx, &coeffs, log2, false, 0, !bypass, ts);
+                }
+                sink.trace
+            };
+            assert_eq!(chroma_trace(before), chroma_trace(after));
+        }
+    }
+
+    #[test]
+    fn residual_group_inference_and_level_coding() {
+        // In reverse order: a long Rice code, an empty group, an inferred
+        // DC, then more levels than there are greater1 flags. Both widely
+        // spaced groups have valid hidden signs.
+        let mut coeffs = [0i16; 64];
+        coeffs[..11].copy_from_slice(&[1, -12, 1, 2, 3, 4, 1, -2, 1, -1, 2]);
+        coeffs[16] = -1;
+        coeffs[51] = -1;
+        coeffs[63] = 4094;
+        let mut ctx = ContextSet::init_islice(26);
+        ctx.persistent_rice = true;
+        let rate = estimate_residual_bits(&mut ctx.clone(), &coeffs, 3, true, 0, true);
+        let mut enc = CabacEncoder::new();
+        encode_residual(&mut enc, &mut ctx, &coeffs, 3, true, 0, true);
+        // Pin both the fractional sum used by RD and the arithmetic output.
+        assert_eq!(rate.to_bits(), 1_122_066_461);
+        assert_eq!(enc.coded_bits(), rate);
+        enc.encode_terminate(1);
+        assert_eq!(
+            enc.finish(),
+            [
+                33, 183, 118, 219, 254, 183, 3, 203, 133, 35, 220, 81, 111, 217, 246, 128
+            ]
+        );
+    }
+
+    #[test]
+    fn counted_bypass_bins_preserve_fractional_rounding() {
+        // These 27 bypass bins cross three powers of two. Adding 27.0 to
+        // the fractional cost in one operation would round one ULP higher.
+        let coeffs = make_coeffs(&[(0, 4095)], 16);
+        let mut ctx = ContextSet::init_islice(48);
+        let rate = estimate_residual_bits(&mut ctx.clone(), &coeffs, 2, true, 0, true);
+        let mut enc = CabacEncoder::new();
+        encode_residual(&mut enc, &mut ctx, &coeffs, 2, true, 0, true);
+        assert_eq!(rate.to_bits(), 1_107_870_972);
+        assert_eq!(rate, enc.coded_bits());
+    }
+
+    #[test]
     fn encode_all_zero_does_nothing() {
         let mut enc = CabacEncoder::new();
         let mut ctx = ContextSet::init_islice(26);
@@ -908,9 +997,9 @@ mod tests {
 
     #[test]
     fn sign_hiding_threshold_is_four_scan_positions() {
-        assert!(!sign_is_hidden(&[3, 0], true));
-        assert!(sign_is_hidden(&[4, 0], true));
-        assert!(sign_is_hidden(&[15, 11, 4], true));
-        assert!(!sign_is_hidden(&[15, 4], false));
+        assert!(!sign_is_hidden(0b1001, true));
+        assert!(sign_is_hidden(0b10001, true));
+        assert!(sign_is_hidden(0x8810, true));
+        assert!(!sign_is_hidden(0x8010, false));
     }
 }

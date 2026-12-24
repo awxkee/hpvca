@@ -210,20 +210,11 @@ impl KeyframePlacer {
 
 /// QP offset of P pictures against keyframes. Every later picture of the GOP
 /// is predicted, directly or not, from the keyframe, so bits spent there go
-/// furthest. Measured on real clips, BD-rate by VMAF: +1 / +2 / +3 gave −1.6
-/// / −3.5 / −4.3% against none; later, with the lookahead lowering the QP of
-/// what persists, +4 / +5 gave a further −2.0 / −2.5% against +3 (the gain
-/// is on moving content; +5 costs 2% on a near-static clip).
-const P_QP_OFFSET: i8 = 4;
+/// furthest.
+pub(crate) const P_QP_OFFSET: i8 = 4;
 /// QP offset of the first layer of B pictures against keyframes, two above
 /// [`P_QP_OFFSET`]; each deeper layer adds one. On top of it B pictures take
-/// the lookahead's QP deltas as P pictures do. Measured on ten clips at depth
-/// 2 with those deltas, BD-rate by VMAF / PSNR against P pictures only: 5 / 6
-/// / 7 gave −7.5 / −7.9 / −7.6% and −12.9 / −13.5 / −13.6%. Without the
-/// deltas no value of this offset helped (3 to 6: within 1% of each other):
-/// B pictures then came out 2 dB below the anchors beside them. No step
-/// between layers cost 0.3% / 0.5%. In a GOP with B pictures a P offset of 3
-/// instead of 4 gave −0.75 / −0.4%, with clips ±2.5% either way: not taken.
+/// the lookahead's QP deltas as P pictures do.
 const B_QP_OFFSET_BASE: i8 = 6;
 
 pub(crate) fn idr() -> FramePlan {

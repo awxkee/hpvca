@@ -183,6 +183,44 @@ pub(crate) fn coeff_scan(log2_ts: u32, scan_idx: u8) -> &'static [(usize, usize)
     }
 }
 
+/// Raster offsets for the same positions as [`coeff_scan`]. RDOQ visits
+/// each position several times, usually without needing either coordinate.
+#[inline]
+pub(crate) fn coeff_scan_offsets(log2_ts: u32, scan_idx: u8) -> &'static [u16] {
+    const fn offsets<const LEN: usize>(scan: &[(usize, usize); LEN], stride: usize) -> [u16; LEN] {
+        let mut result = [0; LEN];
+        let mut i = 0;
+        while i < LEN {
+            result[i] = (scan[i].0 * stride + scan[i].1) as u16;
+            i += 1;
+        }
+        result
+    }
+    static FOUR: [[u16; 16]; 3] = [
+        offsets(&DIAG_SCAN_4X4, 4),
+        offsets(&COEFF_SCAN_4_H, 4),
+        offsets(&COEFF_SCAN_4_V, 4),
+    ];
+    static EIGHT: [[u16; 64]; 3] = [
+        offsets(&ZIGZAG, 8),
+        offsets(&COEFF_SCAN_8_H, 8),
+        offsets(&COEFF_SCAN_8_V, 8),
+    ];
+    static SIXTEEN: [[u16; 256]; 3] = [
+        offsets(&ZIGZAG_16X16, 16),
+        offsets(&COEFF_SCAN_16_H, 16),
+        offsets(&COEFF_SCAN_16_V, 16),
+    ];
+    static THIRTY_TWO: [u16; 1024] = offsets(&COEFF_SCAN_32_D, 32);
+    match (log2_ts, scan_idx) {
+        (2, _) => &FOUR[scan_idx as usize],
+        (3, _) => &EIGHT[scan_idx as usize],
+        (4, _) => &SIXTEEN[scan_idx as usize],
+        (5, 0) => &THIRTY_TWO,
+        _ => panic!("unsupported scan log2={log2_ts} idx={scan_idx}"),
+    }
+}
+
 /// Sub-block grid scan `(sbx, sby)` for a TB.
 pub(crate) fn sb_scan_for(log2_ts: u32, scan_idx: u8) -> &'static [(usize, usize)] {
     match (log2_ts, scan_idx) {
@@ -347,6 +385,21 @@ fn build_sb_scan(log2_ts: u32, scan_idx: u8) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    #[test]
+    fn raster_offsets_follow_each_coefficient_scan() {
+        for log2 in 2..=5 {
+            for idx in 0..=if log2 == 5 { 0 } else { 2 } {
+                let offsets = coeff_scan_offsets(log2, idx);
+                let scan = coeff_scan(log2, idx);
+                assert_eq!(offsets.len(), scan.len());
+                for (&offset, &(row, col)) in offsets.iter().zip(scan) {
+                    assert_eq!(usize::from(offset), (row << log2) + col);
+                }
+            }
+        }
+    }
+
     #[test]
     fn diagonal_matches_static_tables() {
         // The generator (used for the horizontal/vertical scans) must reproduce

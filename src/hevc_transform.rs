@@ -29,7 +29,9 @@
 
 //! Spec-faithful HEVC integer transform, quantization, and dequantization.
 
-use crate::cabac::residual::{sig_coeff_ctx, single_sig_coeff_ctx};
+use crate::cabac::residual::{
+    SigCoeffContexts, last_sig_context, last_sig_group, level_context_set, sig_coeff_contexts,
+};
 use crate::cabac::{ContextSet, MAX_PERSISTENT_RICE};
 use crate::scaling::ScalingTable;
 use std::sync::OnceLock;
@@ -138,6 +140,7 @@ pub(crate) struct RdoqScratch {
     /// (`rd_sign_hiding_repair`) instead of error-only (`Speed::rd_sign_hiding`).
     pub(crate) rd_sign_hiding: bool,
     cost_coeff: [f32; MAX_TB],
+    // Uncoded distortion in raster order, also used by SIMD preparation.
     cost_coeff0: [f32; MAX_TB],
     cost_sig: [f32; MAX_TB],
     cost_group_sig: [f32; 64],
@@ -717,115 +720,53 @@ fn persistent_rice_seed(ctx: &ContextSet, is_luma: bool, transform_skip: bool) -
 
 #[inline]
 fn coeff_remaining_bits(value: u32, rice: u32) -> f32 {
-    if value < (4u32 << rice) {
-        (value >> rice) as f32 + 1.0 + rice as f32
-    } else {
-        let mut prefix = 4u32;
-        while value >= (((1u32 << (prefix + 1 - 3)) + 2) << rice) {
-            prefix += 1;
-        }
-        // Unary prefix + separator, followed by the extended suffix.
-        (prefix + 1 + prefix - 3 + rice) as f32
-    }
+    crate::cabac::residual::coeff_remaining_bin_count(value, rice) as f32
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn rdoq_level_bits(
-    abs_level: u32,
-    ctx_set: usize,
-    c1: i32,
-    c1_idx: u32,
-    c2_idx: u32,
-    rice: u32,
-    is_luma: bool,
-    ctx: &ContextSet,
-) -> f32 {
-    debug_assert!(abs_level > 0);
-    const C1_FLAGS: u32 = 8;
-    const C2_FLAGS: u32 = 1;
-
-    let mut bits = 1.0; // sign bypass bin
-    let greater1_offset = if is_luma { 0 } else { 16 };
-    let one_ctx = (greater1_offset + ctx_set * 4 + c1.clamp(0, 3) as usize)
-        .min(ctx.coeff_abs_level_greater1.len() - 1);
-    let greater2_offset = if is_luma { 0 } else { 4 };
-    let abs_ctx = (greater2_offset + ctx_set).min(ctx.coeff_abs_level_greater2.len() - 1);
-    let base_level = if c1_idx < C1_FLAGS {
-        2 + (c2_idx < C2_FLAGS) as u32
-    } else {
-        1
-    };
-
-    if abs_level >= base_level {
-        bits += coeff_remaining_bits(abs_level - base_level, rice);
-        if c1_idx < C1_FLAGS {
-            bits += ctx.coeff_abs_level_greater1[one_ctx].estimated_bits(1);
-            if c2_idx < C2_FLAGS {
-                bits += ctx.coeff_abs_level_greater2[abs_ctx].estimated_bits(1);
-            }
-        }
-    } else if abs_level == 1 {
-        if c1_idx < C1_FLAGS {
-            bits += ctx.coeff_abs_level_greater1[one_ctx].estimated_bits(0);
-        }
-    } else {
-        debug_assert_eq!(abs_level, 2);
-        if c1_idx < C1_FLAGS {
-            bits += ctx.coeff_abs_level_greater1[one_ctx].estimated_bits(1);
-            if c2_idx < C2_FLAGS {
-                bits += ctx.coeff_abs_level_greater2[abs_ctx].estimated_bits(0);
-            }
-        }
-    }
-    bits
+/// Frozen CABAC costs for the last significant coordinate on each axis.
+/// Positions in one prefix group have the same number of suffix bins.
+struct LastSigBits {
+    x: [f32; 10],
+    y: [f32; 10],
 }
 
-#[inline]
-fn last_sig_bits(
-    ctx: &ContextSet,
-    x: usize,
-    y: usize,
-    log2_size: u32,
-    scan_idx: u8,
-    is_luma: bool,
-) -> f32 {
-    static GROUP_IDX: [usize; 32] = [
-        0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9,
-        9, 9,
-    ];
-    static MIN_IN_GROUP: [usize; 10] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24];
-
-    let (x, y) = if scan_idx == 2 { (y, x) } else { (x, y) };
-    let (ctx_offset, ctx_shift) = if is_luma {
-        (
-            (3 * (log2_size - 2) + ((log2_size - 1) >> 2)) as usize,
-            ((log2_size + 1) >> 2) as usize,
-        )
-    } else {
-        (15usize, (log2_size - 2) as usize)
-    };
-    let max_group = GROUP_IDX[(1usize << log2_size) - 1];
-
-    let prefix_bits = |value: usize, models: &[crate::cabac::engine::CtxModel]| {
-        let group = GROUP_IDX[value];
-        let mut bits = 0.0;
-        for i in 0..group {
-            let ci = (ctx_offset + (i >> ctx_shift)).min(models.len() - 1);
-            bits += models[ci].estimated_bits(1);
+impl LastSigBits {
+    #[inline]
+    fn new(ctx: &ContextSet, log2_size: u32, scan_idx: u8, is_luma: bool) -> Self {
+        let (offset, shift) = last_sig_context(log2_size, is_luma);
+        let max_group = last_sig_group((1usize << log2_size) - 1) as usize;
+        // Vertical scans signal the row using the x context and vice versa.
+        let (x_models, y_models) = if scan_idx == 2 {
+            (&ctx.last_sig_coeff_y_prefix, &ctx.last_sig_coeff_x_prefix)
+        } else {
+            (&ctx.last_sig_coeff_x_prefix, &ctx.last_sig_coeff_y_prefix)
+        };
+        let mut x = [0.0; 10];
+        let mut y = [0.0; 10];
+        let (mut xp, mut yp) = (0.0, 0.0);
+        // Each successive group extends the same unary prefix by one
+        // bin. Keep each axis's additions in bitstream order.
+        for group in 0..max_group {
+            let ci = (offset + (group >> shift)).min(x_models.len() - 1);
+            let xm = x_models[ci];
+            let ym = y_models[ci];
+            let suffix = (group.saturating_sub(2) / 2) as f32;
+            x[group] = xp + xm.estimated_bits(0) + suffix;
+            y[group] = yp + ym.estimated_bits(0) + suffix;
+            xp += xm.estimated_bits(1);
+            yp += ym.estimated_bits(1);
         }
-        if group < max_group {
-            let ci = (ctx_offset + (group >> ctx_shift)).min(models.len() - 1);
-            bits += models[ci].estimated_bits(0);
-        }
-        if group > 3 {
-            bits += ((group - 2) / 2) as f32;
-            debug_assert!(value >= MIN_IN_GROUP[group]);
-        }
-        bits
-    };
+        // The longest prefix has no terminating zero.
+        let suffix = ((max_group - 2) / 2) as f32;
+        x[max_group] = xp + suffix;
+        y[max_group] = yp + suffix;
+        Self { x, y }
+    }
 
-    prefix_bits(x, &ctx.last_sig_coeff_x_prefix) + prefix_bits(y, &ctx.last_sig_coeff_y_prefix)
+    #[inline]
+    fn bits(&self, col: usize, row: usize) -> f32 {
+        self.x[last_sig_group(col) as usize] + self.y[last_sig_group(row) as usize]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -930,7 +871,12 @@ fn rdoq_with_sign_hiding_into(
     ctx: &ContextSet,
     levels: &mut [i16; MAX_TB],
     scratch: &mut RdoqScratch,
-) {
+    check_only: bool,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    let batched = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(all(target_arch = "x86_64", feature = "avx")))]
+    let batched = cfg!(all(target_arch = "aarch64", feature = "neon"));
     if rdoq_disabled() {
         quantize_impl_into(
             tb.coeff,
@@ -941,7 +887,7 @@ fn rdoq_with_sign_hiding_into(
             tb.scaling,
             levels,
         );
-        return;
+        return levels[..tb.n * tb.n].iter().any(|&level| level != 0);
     }
     let RdoqTb {
         coeff,
@@ -958,7 +904,6 @@ fn rdoq_with_sign_hiding_into(
     let weights = rdoq_weights_for(n, is_luma, scratch.perceptual);
     let single_sig_ctx = ctx.transform_skip_context && (transform_skip || ctx.transquant_bypass);
     const GROUP_SIZE: usize = 16;
-    const C1_FLAGS: u32 = 8;
 
     let num_coeffs = n * n;
     debug_assert_eq!(scan.len(), num_coeffs);
@@ -967,9 +912,35 @@ fn rdoq_with_sign_hiding_into(
     let num_groups = num_coeffs / GROUP_SIZE;
     let sb_side = n / 4;
     let sb_scan = crate::dct::sb_scan_for(log2_size, scan_idx);
+
     let q_bits = 14 + qp as i64 / 6 + (15 - bit_depth as i64 - log2_size as i64);
     let cs = CoeffScale::new(qp, scaling);
     let round = 1i64 << (q_bits - 1);
+    // The reverse scan returns a zero block when none of the rounded
+    // magnitudes can seed its last coefficient. Test in raster order so
+    // blocks with a nonzero low-frequency coefficient exit this check early.
+    let block = &coeff[..num_coeffs];
+    let all_zero = if let Some((qc, _)) = cs.table {
+        block
+            .iter()
+            .zip(&qc[..num_coeffs])
+            .all(|(&c, &q)| i64::from(c.unsigned_abs()) * i64::from(q) < round)
+    } else {
+        let max_zero = u32::try_from((round - 1) / cs.q_scale).unwrap_or(u32::MAX);
+        let (groups, _) = block.as_chunks::<GROUP_SIZE>();
+        groups
+            .iter()
+            .all(|group| group.iter().map(|c| c.unsigned_abs()).max().unwrap_or(0) <= max_zero)
+    };
+    if all_zero {
+        if !check_only {
+            levels[..num_coeffs].fill(0);
+        }
+        return false;
+    }
+    debug_assert_eq!(scan, crate::dct::coeff_scan(log2_size, scan_idx));
+    let positions = crate::dct::coeff_scan_offsets(log2_size, scan_idx);
+    let sig_contexts = sig_coeff_contexts(log2_size, scan_idx, is_luma, single_sig_ctx);
     let distortion = RdoqDistortion::new(n, qp, bit_depth);
 
     let rd_sign_hiding = scratch.rd_sign_hiding;
@@ -982,16 +953,77 @@ fn rdoq_with_sign_hiding_into(
         cost_group_sig,
         group_flags,
     } = scratch;
-    // Every coefficient and group entry is assigned on this reverse scan before
-    // it can be observed. This avoids clearing the level and group arrays for
-    // every winner-only TU.
+    #[cfg(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "x86_64", feature = "avx")
+    ))]
+    if batched {
+        #[cfg(target_arch = "x86_64")]
+        use crate::avx::prepare_rdoq_avx2 as prepare;
+        #[cfg(target_arch = "aarch64")]
+        use crate::neon::prepare_rdoq_neon as prepare;
+        // Reuse the output buffer for the initial rounded magnitudes. The
+        // coefficient scan replaces each entry with the chosen magnitude.
+        // SAFETY: AArch64 provides NEON and the x86 path checks AVX2 above.
+        // Both kernels check the lengths before processing a block.
+        unsafe {
+            prepare(
+                block,
+                cs.table.map(|(quant, _)| quant),
+                cs.q_scale as u32,
+                q_bits as u32,
+                distortion.scale,
+                weights,
+                levels,
+                cost_coeff0,
+            );
+        }
+    }
+    // Above the last rounded nonzero, only uncoded distortion and zero
+    // levels are needed. Preserve its reverse-order sum for both costs.
     let mut block_uncoded_cost = 0.0;
-    let mut base_cost = 0.0;
-    let mut last_scan_pos = None;
-    let mut last_group = 0usize;
+    let uncoded_distortion =
+        |coeff_abs: i64, weight: f32| (coeff_abs * coeff_abs) as f32 * distortion.scale * weight;
+    let initial_last = positions
+        .iter()
+        .enumerate()
+        .rfind(|&(_, &pos)| {
+            let pos = pos as usize;
+            if batched {
+                if levels[pos] != 0 {
+                    return true;
+                }
+                block_uncoded_cost += cost_coeff0[pos];
+            } else {
+                let coeff_abs = i64::from(coeff[pos].unsigned_abs());
+                if coeff_abs * cs.qs(pos) >= round {
+                    return true;
+                }
+                levels[pos] = 0;
+                block_uncoded_cost +=
+                    uncoded_distortion(coeff_abs, weights.map_or(1.0, |w| w[pos]));
+            }
+            false
+        })
+        .expect("the zero-block check found a rounded nonzero")
+        .0;
+    let mut base_cost = block_uncoded_cost;
+    let last_group = initial_last / GROUP_SIZE;
+    group_flags[..num_groups].fill(0);
+    // Persistent Rice adaptation seeds each coefficient group from the
+    // running statistic instead of 0, read from the same bank the emitter
+    // uses (see [`persistent_rice_seed`]). The statistic itself is not
+    // updated here: RDOQ prices a single candidate block, and the real
+    // update happens when the chosen levels are coded.
+    let rice = if ctx.persistent_rice {
+        persistent_rice_seed(ctx, is_luma, transform_skip)
+    } else {
+        0
+    };
+
     let mut carry_c1 = 1i32;
 
-    for group in (0..num_groups).rev() {
+    for group in (0..=last_group).rev() {
         // The last/non-coded group has no coded_sub_block_flag contribution.
         // Set this entry lazily rather than clearing the complete array.
         cost_group_sig[group] = 0.0;
@@ -1001,146 +1033,106 @@ fn rdoq_with_sign_hiding_into(
         let right = sbx + 1 < sb_side && group_flags[group_grid + 1] != 0;
         let below = sby + 1 < sb_side && group_flags[group_grid + sb_side] != 0;
         let prev_csbf = right as u8 | ((below as u8) << 1);
-        group_flags[group_grid] = 0;
 
-        let mut ctx_set = if group == 0 || !is_luma {
-            0usize
-        } else {
-            2usize
-        };
-        if carry_c1 == 0 {
-            ctx_set += 1;
-        }
-        let mut c1 = 1i32;
-        let mut c1_idx = 0u32;
-        let mut c2_idx = 0u32;
-        // Persistent Rice adaptation seeds each coefficient group from the
-        // running statistic instead of 0, read from the same bank the emitter
-        // uses (see [`persistent_rice_seed`]). The statistic itself is not
-        // updated here: RDOQ prices a single candidate block, and the real
-        // update happens when the chosen levels are coded.
-        let mut rice = if ctx.persistent_rice {
-            persistent_rice_seed(ctx, is_luma, transform_skip)
-        } else {
-            0
-        };
-
+        let ctx_set = level_context_set(group, is_luma, carry_c1 == 0);
+        let mut rate = GroupRate::empty(rice);
         let mut group_sig_cost = 0.0;
         let mut group_coded_level_and_dist = 0.0;
         let mut group_uncoded_dist = 0.0;
-        let mut nnz_before_pos0 = 0usize;
+        let mut nz_before_pos0 = false;
         let mut group_has_nonzero = false;
 
-        for k in (0..GROUP_SIZE).rev() {
+        let sig_indices = sig_contexts.group(group, prev_csbf);
+        let group_end = (group_start + GROUP_SIZE).min(initial_last + 1);
+        for (k, &pos) in positions[group_start..group_end].iter().enumerate().rev() {
             let scan_pos = group_start + k;
-            let (row, col) = scan[scan_pos];
-            let pos = row * n + col;
-            let coeff_abs = (coeff[pos] as i64).abs();
-            let scaled = coeff_abs * cs.qs(pos);
-            let m = cs.m(pos);
-            let max_abs = ((scaled + round) >> q_bits).clamp(0, i16::MAX as i64) as u32;
-            let dist_weight = weights.map_or(1.0, |w| w[pos]);
-            let dist0 = distortion.coefficient_cost(coeff_abs, 0, m) * dist_weight;
-            cost_coeff0[scan_pos] = dist0;
+            let pos = pos as usize;
+            let (max_abs, dist0) = if batched {
+                (levels[pos] as u32, cost_coeff0[pos])
+            } else {
+                let coeff_abs = i64::from(coeff[pos]).abs();
+                let scaled = coeff_abs * cs.qs(pos);
+                (
+                    ((scaled + round) >> q_bits).clamp(0, i16::MAX as i64) as u32,
+                    uncoded_distortion(coeff_abs, weights.map_or(1.0, |w| w[pos])),
+                )
+            };
             block_uncoded_cost += dist0;
-
-            if last_scan_pos.is_none() && max_abs == 0 {
-                levels[pos] = 0;
-                cost_coeff[scan_pos] = dist0;
-                base_cost += dist0;
+            let is_last = scan_pos == initial_last;
+            let sig_ctx = ctx.sig_coeff_flag[sig_indices[k] as usize];
+            // The last position has an implicit significance flag.
+            let sig_lambda = if is_last { 0.0 } else { lambda };
+            let sig0 = sig_lambda * sig_ctx.estimated_bits(0);
+            if max_abs == 0 {
+                // Batched preparation already wrote the zero level.
+                if !batched {
+                    levels[pos] = 0;
+                }
+                cost_sig[scan_pos] = sig0;
+                base_cost += dist0 + sig0;
+                group_sig_cost += sig0;
                 continue;
             }
-            if last_scan_pos.is_none() {
-                last_scan_pos = Some(scan_pos);
-                last_group = group;
-            }
-            let is_last = last_scan_pos == Some(scan_pos);
-            let sig_ctx = if single_sig_ctx {
-                single_sig_coeff_ctx(is_luma)
-            } else {
-                sig_coeff_ctx(col, row, prev_csbf, log2_size, scan_idx, is_luma)
-                    .min(ctx.sig_coeff_flag.len() - 1)
+            let coeff_abs = i64::from(coeff[pos]).abs();
+            let dist_weight = weights.map_or(1.0, |w| w[pos]);
+            let sig1 = sig_lambda * sig_ctx.estimated_bits(1);
+            let m = cs.m(pos);
+            let coded = |abs_level: u32| {
+                let dist = distortion.coefficient_cost(coeff_abs, abs_level, m) * dist_weight;
+                let rate = rate.level_bits(abs_level, ctx_set, ctx);
+                dist + sig1 + lambda * rate
             };
-            let sig0 = if is_last {
-                0.0
-            } else {
-                lambda * ctx.sig_coeff_flag[sig_ctx].estimated_bits(0)
-            };
-            let sig1 = if is_last {
-                0.0
-            } else {
-                lambda * ctx.sig_coeff_flag[sig_ctx].estimated_bits(1)
-            };
-
-            let mut best_level = 0u32;
-            let mut best_cost = dist0 + sig0;
-            if max_abs > 0 {
-                let min_abs = if max_abs > 1 { max_abs - 1 } else { 1 };
-                let coded = |abs_level: u32| {
-                    let dist = distortion.coefficient_cost(coeff_abs, abs_level, m) * dist_weight;
-                    let rate =
-                        rdoq_level_bits(abs_level, ctx_set, c1, c1_idx, c2_idx, rice, is_luma, ctx);
-                    dist + sig1 + lambda * rate
-                };
-                let cost_max = coded(max_abs);
-                let cost_min = if min_abs == max_abs {
-                    cost_max
+            // A rounded one has only one coded candidate. A constant
+            // level lets the compiler simplify its bin count.
+            // Zero wins ties with max, then max wins ties with max - 1.
+            let cost_zero = dist0 + sig0;
+            let (best_level, best_cost) = if max_abs == 1 {
+                let cost_one = coded(1);
+                if is_last | (cost_one < cost_zero) {
+                    (1, cost_one)
                 } else {
-                    coded(min_abs)
+                    (0, cost_zero)
+                }
+            } else {
+                let cost_max = coded(max_abs);
+                let cost_min = coded(max_abs - 1);
+                let (level, cost) = if is_last | (max_abs >= 3) | (cost_max < cost_zero) {
+                    (max_abs, cost_max)
+                } else {
+                    (0, cost_zero)
                 };
-                if !is_last && max_abs >= 3 {
-                    // HM directly tests zero for small levels only. Larger
-                    // all-zero choices are handled more efficiently by CG
-                    // and last cleanup.
-                    (best_cost, best_level) = (cost_max, max_abs);
-                } else if cost_max < best_cost || is_last {
-                    (best_cost, best_level) = (cost_max, max_abs);
+                if cost_min < cost {
+                    (max_abs - 1, cost_min)
+                } else {
+                    (level, cost)
                 }
-                if min_abs != max_abs && cost_min < best_cost {
-                    (best_cost, best_level) = (cost_min, min_abs);
-                }
-            }
+            };
+            let best_sig = if best_level == 0 { sig0 } else { sig1 };
 
-            levels[pos] = best_level as i16;
-            cost_coeff[scan_pos] = best_cost;
-            cost_sig[scan_pos] = if best_level == 0 { sig0 } else { sig1 };
+            // Subsequent cleanup only reads magnitudes. Store the sign now
+            // while the coefficient is hot instead of walking the scan again.
+            let level = best_level as i16;
+            levels[pos] = if coeff[pos] < 0 { -level } else { level };
+            cost_sig[scan_pos] = best_sig;
             base_cost += best_cost;
-            group_sig_cost += cost_sig[scan_pos];
+            group_sig_cost += best_sig;
 
             if best_level > 0 {
+                // Last-position cleanup only reads these for nonzero levels.
+                cost_coeff[scan_pos] = best_cost;
+                if !batched {
+                    cost_coeff0[pos] = dist0;
+                }
                 group_has_nonzero = true;
-                group_coded_level_and_dist += best_cost - cost_sig[scan_pos];
+                group_coded_level_and_dist += best_cost - best_sig;
                 group_uncoded_dist += dist0;
-                if k != 0 {
-                    nnz_before_pos0 += 1;
-                }
+                nz_before_pos0 |= k != 0;
 
-                let base_level = if c1_idx < C1_FLAGS {
-                    2 + (c2_idx == 0) as u32
-                } else {
-                    1
-                };
-                if best_level >= base_level && best_level > (3 << rice) {
-                    rice = (rice + 1).min(if ctx.persistent_rice {
-                        MAX_PERSISTENT_RICE
-                    } else {
-                        4
-                    });
-                }
-                c1_idx += 1;
-                if best_level > 1 {
-                    c1 = 0;
-                    c2_idx += 1;
-                } else if (1..3).contains(&c1) {
-                    c1 += 1;
-                }
+                rate.advance(best_level, ctx.persistent_rice);
             }
         }
-        carry_c1 = c1;
+        carry_c1 = rate.c1;
 
-        let Some(_) = last_scan_pos else {
-            continue;
-        };
         if group == last_group {
             group_flags[group_grid] = 1;
             continue;
@@ -1166,7 +1158,7 @@ fn rdoq_with_sign_hiding_into(
 
         // With an explicitly coded non-zero CG, coefficient zero is inferred
         // significant when no higher position in the group is significant.
-        if nnz_before_pos0 == 0 {
+        if !nz_before_pos0 {
             base_cost -= cost_sig[group_start];
             group_sig_cost -= cost_sig[group_start];
             cost_sig[group_start] = 0.0;
@@ -1178,11 +1170,8 @@ fn rdoq_with_sign_hiding_into(
             base_cost = zero_group_cost;
             cost_group_sig[group] = csbf0;
             group_flags[group_grid] = 0;
-            for scan_pos in group_start..group_start + GROUP_SIZE {
-                let (row, col) = scan[scan_pos];
-                levels[row * n + col] = 0;
-                cost_coeff[scan_pos] = cost_coeff0[scan_pos];
-                cost_sig[scan_pos] = 0.0;
+            for &pos in &positions[group_start..group_start + GROUP_SIZE] {
+                levels[pos as usize] = 0;
             }
         } else {
             base_cost = coded_group_cost;
@@ -1190,10 +1179,6 @@ fn rdoq_with_sign_hiding_into(
             group_flags[group_grid] = 1;
         }
     }
-
-    let Some(initial_last) = last_scan_pos else {
-        return;
-    };
 
     // Compare the non-zero TU against CBF=0, then move the last-significant
     // position down through trailing unit levels. HM stops once it reaches a
@@ -1205,6 +1190,13 @@ fn rdoq_with_sign_hiding_into(
     };
     let mut best_cost = block_uncoded_cost + lambda * cbf.estimated_bits(0);
     base_cost += lambda * cbf.estimated_bits(1);
+    let p = FrozenTbCost {
+        positions,
+        last_bits: LastSigBits::new(ctx, log2_size, scan_idx, is_luma),
+        is_luma,
+        weights,
+        sig_contexts,
+    };
     let mut best_last_p1 = 0usize;
     let mut stop = false;
     for group in (0..=last_group).rev() {
@@ -1214,18 +1206,15 @@ fn rdoq_with_sign_hiding_into(
         if group_flags[group_grid] == 0 {
             continue;
         }
-        for k in (0..GROUP_SIZE).rev() {
-            let scan_pos = group * GROUP_SIZE + k;
-            if scan_pos > initial_last {
-                continue;
-            }
-            let (row, col) = scan[scan_pos];
-            let pos = row * n + col;
+        let group_start = group * GROUP_SIZE;
+        let group_end = (group_start + GROUP_SIZE).min(initial_last + 1);
+        for (k, &pos) in positions[group_start..group_end].iter().enumerate().rev() {
+            let scan_pos = group_start + k;
+            let pos = pos as usize;
             let level = levels[pos].unsigned_abs() as u32;
             if level != 0 {
-                let total = base_cost
-                    + lambda * last_sig_bits(ctx, col, row, log2_size, scan_idx, is_luma)
-                    - cost_sig[scan_pos];
+                let (row, col) = (pos >> log2_size, pos & (n - 1));
+                let total = base_cost + lambda * p.last_bits.bits(col, row) - cost_sig[scan_pos];
                 if total < best_cost {
                     best_cost = total;
                     best_last_p1 = scan_pos + 1;
@@ -1234,7 +1223,7 @@ fn rdoq_with_sign_hiding_into(
                     stop = true;
                     break;
                 }
-                base_cost += cost_coeff0[scan_pos] - cost_coeff[scan_pos];
+                base_cost += cost_coeff0[pos] - cost_coeff[scan_pos];
             } else {
                 base_cost -= cost_sig[scan_pos];
             }
@@ -1244,25 +1233,45 @@ fn rdoq_with_sign_hiding_into(
         }
     }
 
-    // Everything above the first candidate last position is zero already.
-    for &(row, col) in &scan[best_last_p1..=initial_last] {
-        levels[row * n + col] = 0;
+    if check_only {
+        // Sign hiding can only adjust a group with at least two nonzero
+        // levels, so it cannot change whether the block has a residual.
+        return best_last_p1 != 0;
+    }
+    if best_last_p1 == 0 {
+        levels[..num_coeffs].fill(0);
+        return false;
     }
 
-    for &(row, col) in scan.iter().take(best_last_p1) {
-        let pos = row * n + col;
-        if coeff[pos] < 0 {
-            levels[pos] = -levels[pos];
-        }
+    // Everything above the first candidate last position is zero already.
+    for &pos in &positions[best_last_p1..=initial_last] {
+        levels[pos as usize] = 0;
     }
-    if !rd_sign_hiding {
-        apply_sign_hiding_to_levels(levels, coeff, n, qp, bit_depth, scan, scaling);
-        return;
+
+    // No coefficient group can reach the four-position span for sign hiding.
+    if best_last_p1 <= 4 {
+        return true;
     }
-    let p = FrozenTbCost { is_luma, weights };
-    rd_sign_hiding_repair(tb, levels, ctx, &p);
-    // Safety net: a no-op once every eligible group's parity holds.
-    apply_sign_hiding_to_levels(levels, coeff, n, qp, bit_depth, scan, scaling);
+    if !rd_sign_hiding || !rd_sign_hiding_repair(tb, levels, ctx, &p, best_last_p1 - 1) {
+        // Later groups are empty. The HDQ repair checks the span in each
+        // group, so it also handles a single remaining unit level directly.
+        let active = &scan[..best_last_p1.next_multiple_of(GROUP_SIZE)];
+        sign_bit_hiding_hdq(levels, coeff, n, active, qp, bit_depth, scaling, false);
+    }
+    true
+}
+
+/// Inter RDOQ reports the coded-block flag. A skip probe only needs that flag.
+pub(crate) fn rdoq_inter(
+    tb: &RdoqTb<'_>,
+    is_luma: bool,
+    ctx: &ContextSet,
+    levels: &mut [i16],
+    scratch: &mut RdoqScratch,
+    check_only: bool,
+) -> bool {
+    let levels = levels.try_into().expect("RDOQ buffer has MAX_TB elements");
+    rdoq_with_sign_hiding_into(tb, is_luma, 0, ctx, levels, scratch, check_only)
 }
 
 /// Winner-only RDOQ for a committed luma mode.
@@ -1273,7 +1282,7 @@ pub(crate) fn rdoq_luma_with_sign_hiding_into(
     scratch: &mut RdoqScratch,
 ) {
     let levels = levels.try_into().expect("RDOQ buffer has MAX_TB elements");
-    rdoq_with_sign_hiding_into(tb, true, 0, ctx, levels, scratch);
+    rdoq_with_sign_hiding_into(tb, true, 0, ctx, levels, scratch, false);
 }
 
 /// Winner-only RDOQ for a committed chroma mode. Chroma uses its own
@@ -1287,7 +1296,7 @@ pub(crate) fn rdoq_chroma_with_sign_hiding_into(
     scratch: &mut RdoqScratch,
 ) {
     let levels = levels.try_into().expect("RDOQ buffer has MAX_TB elements");
-    rdoq_with_sign_hiding_into(tb, false, 0, ctx, levels, scratch);
+    rdoq_with_sign_hiding_into(tb, false, 0, ctx, levels, scratch, false);
 }
 
 /// Depth-aware luma RDOQ used by child TUs in the transform quadtree.
@@ -1299,7 +1308,7 @@ pub(crate) fn rdoq_luma_at_depth_with_sign_hiding_into(
     scratch: &mut RdoqScratch,
 ) {
     let levels = levels.try_into().expect("RDOQ buffer has MAX_TB elements");
-    rdoq_with_sign_hiding_into(tb, true, trafo_depth, ctx, levels, scratch);
+    rdoq_with_sign_hiding_into(tb, true, trafo_depth, ctx, levels, scratch, false);
 }
 
 /// Depth-aware chroma RDOQ used by child TUs in the transform quadtree.
@@ -1311,7 +1320,7 @@ pub(crate) fn rdoq_chroma_at_depth_with_sign_hiding_into(
     scratch: &mut RdoqScratch,
 ) {
     let levels = levels.try_into().expect("RDOQ buffer has MAX_TB elements");
-    rdoq_with_sign_hiding_into(tb, false, trafo_depth, ctx, levels, scratch);
+    rdoq_with_sign_hiding_into(tb, false, trafo_depth, ctx, levels, scratch, false);
 }
 
 /// Forward quantization followed by HEVC sign-data hiding.
@@ -1337,28 +1346,6 @@ pub(crate) fn quantize_with_sign_hiding_into(
     quantize_impl_into(coeff, n, qp, bit_depth, Some(scan), scaling, out);
 }
 
-/// Apply HEVC sign-data hiding to an already selected set of coefficient levels.
-/// Winner-only RDOQ changes some of the plain quantizer's levels, so parity is
-/// repaired once after level optimization has finished. Error deltas are computed
-/// lazily only for the eligible coefficient groups instead of written to a full
-/// 1024-entry temporary for every TU.
-fn apply_sign_hiding_to_levels(
-    levels: &mut [i16; MAX_TB],
-    coeff: &[i32],
-    n: usize,
-    qp: u8,
-    bit_depth: u8,
-    scan: &[(usize, usize)],
-    scaling: Option<&ScalingTable>,
-) {
-    let abs_sum = levels[..n * n].iter().fold(0u32, |sum, level| {
-        sum.saturating_add(level.unsigned_abs() as u32)
-    });
-    if abs_sum >= 2 {
-        sign_bit_hiding_hdq(levels, coeff, n, scan, qp, bit_depth, scaling, false);
-    }
-}
-
 fn quantize_impl_into(
     coeff: &[i32],
     n: usize,
@@ -1373,20 +1360,29 @@ fn quantize_impl_into(
     let q_bits = 14 + (qp as i64) / 6 + (15 - bd - log2n);
     let cs = CoeffScale::new(qp, scaling);
     let offset = 171i64 << (q_bits - 9); // intra
+    // An arithmetic shift rounds down. For negative products use
+    // ceil((product - offset) / 2^q) = (product + 2^q - 1 - offset) >> q.
+    // This keeps the signed multiply and lets both loops vectorize.
+    let negative_offset = (1i64 << q_bits) - 1 - offset;
+    let quantize = |c: i32, q: i64| {
+        let bias = if c < 0 { negative_offset } else { offset };
+        let signed = (i64::from(c) * q + bias) >> q_bits;
+        signed.clamp(i16::MIN as i64, i16::MAX as i64) as i16
+    };
+    let len = n * n;
+    let pairs = out[..len].iter_mut().zip(&coeff[..len]);
+    // The sum is bounded by MAX_TB * 32768.
     let mut abs_sum = 0u32;
-
-    for (pos, (level, &coefficient)) in out[..n * n].iter_mut().zip(coeff).enumerate() {
-        // i64 product: |coeff| can reach ~2^16 and q_scale ~2^15, so the product
-        // overflows i32; keep this one multiply in i64.
-        let coefficient = coefficient as i64;
-        let magnitude = (coefficient.abs() * cs.qs(pos) + offset) >> q_bits;
-        let signed = if coefficient < 0 {
-            -magnitude
-        } else {
-            magnitude
-        };
-        *level = signed.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        abs_sum = abs_sum.saturating_add((*level).unsigned_abs() as u32);
+    if let Some((qc, _)) = cs.table {
+        for ((dst, &c), &q) in pairs.zip(&qc[..len]) {
+            *dst = quantize(c, i64::from(q));
+            abs_sum += u32::from(dst.unsigned_abs());
+        }
+    } else {
+        for (dst, &c) in pairs {
+            *dst = quantize(c, cs.q_scale);
+            abs_sum += u32::from(dst.unsigned_abs());
+        }
     }
 
     // HM avoids testing the degenerate one-coefficient, unit-level TU.
@@ -1414,7 +1410,7 @@ fn sign_bit_hiding_hdq(
     let num_coeffs = n * n;
     debug_assert_eq!(num_coeffs % GROUP_SIZE, 0);
     debug_assert!(coeff.len() >= num_coeffs);
-    debug_assert_eq!(scan.len(), num_coeffs);
+    debug_assert!(scan.len() <= num_coeffs && scan.len().is_multiple_of(GROUP_SIZE));
     let log2n = n.trailing_zeros() as i64;
     let q_bits = 14 + qp as i64 / 6 + (15 - bit_depth as i64 - log2n);
     let q_bits_8 = q_bits - 8;
@@ -1422,9 +1418,7 @@ fn sign_bit_hiding_hdq(
     let quant_offset = 171i64 << (q_bits - 9);
 
     let mut found_last_group = false;
-    for subset in (0..num_coeffs / GROUP_SIZE).rev() {
-        let sub_pos = subset * GROUP_SIZE;
-        let group = &scan[sub_pos..sub_pos + GROUP_SIZE];
+    for group in scan.as_chunks::<GROUP_SIZE>().0.iter().rev() {
         let row_major = |scan_pos: usize| {
             let (row, col) = group[scan_pos];
             row * n + col
@@ -1440,10 +1434,17 @@ fn sign_bit_hiding_hdq(
                 .iter()
                 .all(|&(r, c)| r & !3 == block_row && c & !3 == block_col)
         );
-        if (0..4).all(|k| {
+        let mut occupied = [0i16; 4];
+        let mut parity = [0i16; 4];
+        for k in 0..4 {
             let start = (block_row + k) * n + block_col;
-            levels[start..start + 4] == [0; 4]
-        }) {
+            let row = &levels[start..start + 4];
+            for j in 0..4 {
+                occupied[j] |= row[j];
+                parity[j] ^= row[j];
+            }
+        }
+        if occupied == [0; 4] {
             continue;
         }
         let Some(first_nz) = (0..GROUP_SIZE).find(|&i| levels[row_major(i)] != 0) else {
@@ -1461,11 +1462,8 @@ fn sign_bit_hiding_hdq(
             continue;
         }
 
-        // Signed and absolute sums have identical parity in two's-complement
-        // arithmetic, matching HM's signed pQCoef accumulation.
-        let sum: i32 = (first_nz..=last_nz)
-            .map(|i| levels[row_major(i)] as i32)
-            .sum();
+        // The low bit of the XOR is the parity of the absolute-level sum.
+        let sum = i32::from(parity[0] ^ parity[1] ^ parity[2] ^ parity[3]);
         let first_pos = row_major(first_nz);
         let sign_bit = (levels[first_pos] < 0) as i32;
         if sign_bit == (sum & 1) {
@@ -1477,9 +1475,9 @@ fn sign_bit_hiding_hdq(
         } else {
             GROUP_SIZE - 1
         };
-        let mut best_cost = i64::MAX;
-        let mut best_pos = None;
-        let mut best_change = 0i32;
+        let mut best_error = -1;
+        let mut best_pos = 0;
+        let mut best_delta = 0;
 
         for i in (0..=search_top).rev() {
             let pos = row_major(i);
@@ -1492,42 +1490,29 @@ fn sign_bit_hiding_hdq(
             };
             let delta = (scaled - (magnitude << q_bits)) >> q_bits_8;
 
-            let candidate = if level != 0 {
-                if delta > 0 {
-                    Some((-delta, 1))
-                } else if i == first_nz && level.unsigned_abs() == 1 {
-                    // Removing the coefficient whose sign is being hidden would
-                    // change which sign the decoder infers.
-                    None
-                } else {
-                    Some((delta, -1))
-                }
-            } else if i < first_nz {
-                // Creating a new first significant coefficient is legal only if
-                // its natural sign equals the sign currently being hidden.
-                let this_sign = (coeff[pos] < 0) as i32;
-                if this_sign == sign_bit {
-                    Some((-delta, 1))
-                } else {
-                    None
-                }
-            } else {
-                Some((-delta, 1))
-            };
-
-            if let Some((cost, change)) = candidate
-                && cost < best_cost
-            {
-                best_cost = cost;
-                best_pos = Some(pos);
-                best_change = change;
+            // The preferred adjustment costs -|delta|. A zero level
+            // always has nonnegative delta, including in the dead zone.
+            // Keep the reverse scan and strict comparison for ties.
+            let error = delta.abs();
+            let removes_first = (i == first_nz) & (level.unsigned_abs() == 1) & (delta <= 0);
+            let changes_sign = (i < first_nz) & (i32::from(coeff[pos] < 0) != sign_bit);
+            if (error > best_error) & !removes_first & !changes_sign {
+                best_error = error;
+                best_pos = pos;
+                best_delta = delta;
             }
         }
 
-        let pos = best_pos.expect("eligible sign-hiding group has a valid adjustment");
-        if levels[pos] == i16::MAX || levels[pos] == i16::MIN {
-            best_change = -1;
-        }
+        debug_assert!(best_error >= 0);
+        let pos = best_pos;
+        let best_change = if (levels[pos] == 0 || best_delta > 0)
+            && levels[pos] != i16::MAX
+            && levels[pos] != i16::MIN
+        {
+            1
+        } else {
+            -1
+        };
         let adjusted = if coeff[pos] >= 0 {
             levels[pos] as i32 + best_change
         } else {
@@ -2116,6 +2101,41 @@ mod tests {
     }
 
     #[test]
+    fn signed_quantizer_matches_magnitude_rounding() {
+        let lists = crate::scaling::lists_for_qp(20).unwrap();
+        let mut coeff = [0i32; MAX_TB];
+        let mut levels = [0i16; MAX_TB];
+        for n in [4usize, 8, 16, 32] {
+            for table in [None, lists.table(n, true)] {
+                for (qp, depth) in [(0, 8), (4, 12), (23, 10), (51, 8), (75, 12)] {
+                    let scale = CoeffScale::new(qp, table);
+                    let shift = 29 + u32::from(qp / 6) - u32::from(depth) - n.trailing_zeros();
+                    let bias = 171i64 << (shift - 9);
+                    for (i, c) in coeff[..n * n].iter_mut().enumerate() {
+                        let threshold = ((1i64 << shift) - bias - 1) / scale.qs(i) + 1;
+                        *c = match i % 8 {
+                            0 => i32::MIN,
+                            1 => i32::MAX,
+                            2 => 0,
+                            3 => -(threshold as i32),
+                            4 => 1 - threshold as i32,
+                            5 => threshold as i32 - 1,
+                            6 => threshold as i32,
+                            _ => (i as i32 * 991 % 65536) - 32768,
+                        };
+                    }
+                    quantize_impl_into(&coeff, n, qp, depth, None, table, &mut levels);
+                    for (i, &c) in coeff[..n * n].iter().enumerate() {
+                        let mag = (i64::from(c).abs() * scale.qs(i) + bias) >> shift;
+                        let signed = mag * i64::from(c.signum());
+                        assert_eq!(levels[i], signed.clamp(-32768, 32767) as i16);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn post_rdoq_sign_hiding_matches_direct_quantizer() {
         let scan = crate::dct::coeff_scan(3, 0);
         let mut coeff = [0i32; MAX_TB];
@@ -2126,8 +2146,26 @@ mod tests {
 
         let direct = quantize_with_sign_hiding(&coeff, 8, 22, 8, scan);
         let mut split = quantize_impl(&coeff, 8, 22, 8, None);
-        apply_sign_hiding_to_levels(&mut split, &coeff, 8, 22, 8, scan, None);
+        sign_bit_hiding_hdq(&mut split, &coeff, 8, scan, 22, 8, None, false);
         assert_eq!(split, direct);
+    }
+
+    #[test]
+    fn remaining_level_rate_matches_the_rice_code_length() {
+        for rice in 0..=MAX_PERSISTENT_RICE {
+            for value in 0..=32768 {
+                let expected = if value < (4 << rice) {
+                    (value >> rice) + 1 + rice
+                } else {
+                    let mut prefix = 4;
+                    while value >= (((1 << (prefix - 2)) + 2) << rice) {
+                        prefix += 1;
+                    }
+                    prefix + 1 + (prefix - 3 + rice)
+                };
+                assert_eq!(coeff_remaining_bits(value, rice), expected as f32);
+            }
+        }
     }
 
     #[test]
@@ -2146,6 +2184,53 @@ mod tests {
             &ctx,
         );
         assert!(levels[..64].iter().all(|&level| level == 0));
+    }
+
+    #[test]
+    fn rdoq_zero_precheck_clears_the_block_below_the_rounding_threshold() {
+        let qp = 36;
+        let ctx = ContextSet::init_islice(qp);
+        let mut scratch = RdoqScratch::new();
+        for n in [4usize, 8, 16, 32] {
+            let len = n * n;
+            let log2n = n.trailing_zeros();
+            let scaled = ScalingTable {
+                m: vec![17; len].into_boxed_slice(),
+                qc: QUANT_SCALE.map(|scale| vec![(scale * 16 / 17) as i32; len].into_boxed_slice()),
+            };
+            for bit_depth in [8, 10, 12] {
+                let q_bits =
+                    14 + i64::from(qp / 6) + (15 - i64::from(bit_depth) - i64::from(log2n));
+                for scaling in [None, Some(&scaled)] {
+                    let q_scale = scaling.map_or(QUANT_SCALE[0], |s| i64::from(s.qc[0][0]));
+                    let max_zero = (((1i64 << (q_bits - 1)) - 1) / q_scale) as i32;
+                    for (last, want) in [(-max_zero, 0), (-(max_zero + 1), -1)] {
+                        let mut coeff = vec![0; len];
+                        coeff[len - 1] = last;
+                        let tb = RdoqTb {
+                            coeff: &coeff,
+                            n,
+                            qp,
+                            bit_depth,
+                            scan: crate::dct::coeff_scan(log2n, 0),
+                            scan_idx: 0,
+                            lambda: 0.0,
+                            scaling,
+                            transform_skip: false,
+                        };
+                        let mut levels = [1i16; MAX_TB];
+                        rdoq_luma_with_sign_hiding_into(&tb, &ctx, &mut levels, &mut scratch);
+                        assert!(levels[..len - 1].iter().all(|&level| level == 0));
+                        assert_eq!(
+                            levels[len - 1],
+                            want,
+                            "{n}x{n}, {bit_depth}-bit, last {last}"
+                        );
+                        assert!(levels[len..].iter().all(|&level| level == 1));
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2235,6 +2320,150 @@ mod tests {
                 .sum();
             let (row, col) = group[first];
             assert_eq!((sum & 1) as i32, (levels[row * 8 + col] < 0) as i32);
+        }
+    }
+
+    #[test]
+    fn cached_last_position_costs_match_frozen_bin_sums() {
+        let mut ctx = ContextSet::init_islice(23);
+        // Distinct x and y costs make a vertical scan swap observable.
+        for model in &mut ctx.last_sig_coeff_y_prefix {
+            model.update(1);
+            model.update(1);
+        }
+        for log2 in 2..=5 {
+            let n = 1usize << log2;
+            for luma in [false, true] {
+                let (offset, shift) = last_sig_context(log2, luma);
+                let axis = |v: usize, models: &[crate::cabac::engine::CtxModel]| {
+                    let group = last_sig_group(v);
+                    let mut bits = 0.0;
+                    for i in 0..last_sig_group(n - 1) {
+                        let ci = (offset + (i as usize >> shift)).min(models.len() - 1);
+                        bits += models[ci].estimated_bits(u8::from(i < group));
+                        if i == group {
+                            break;
+                        }
+                    }
+                    if group > 3 {
+                        bits += ((group - 2) / 2) as f32;
+                    }
+                    bits
+                };
+                for idx in 0..=if log2 == 5 { 0 } else { 2 } {
+                    let costs = LastSigBits::new(&ctx, log2, idx, luma);
+                    for &(row, col) in crate::dct::coeff_scan(log2, idx) {
+                        let (x, y) = if idx == 2 { (row, col) } else { (col, row) };
+                        let bits = axis(x, &ctx.last_sig_coeff_x_prefix)
+                            + axis(y, &ctx.last_sig_coeff_y_prefix);
+                        assert_eq!(costs.bits(col, row).to_bits(), bits.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rd_repair_checks_the_new_first_sign_when_the_span_changes() {
+        let scan = crate::dct::coeff_scan(2, 0);
+        let pos = |k: usize| scan[k].0 * 4 + scan[k].1;
+        let ctx = ContextSet::init_islice(4);
+        let p = FrozenTbCost {
+            positions: crate::dct::coeff_scan_offsets(2, 0),
+            last_bits: LastSigBits::new(&ctx, 2, 0, true),
+            is_luma: true,
+            weights: None,
+            sig_contexts: sig_coeff_contexts(2, 0, true, false),
+        };
+        // The even sum disagrees with the negative first level. Inserting
+        // a positive level at 0 would minimize distortion but hide the wrong
+        // sign. Removing 2 is legal if the next sign agrees or the remaining
+        // span is too short to hide a sign. Otherwise insert at 1.
+        for (next, sign, remove) in [(4, 1, false), (4, -1, true), (8, 1, true)] {
+            let mut levels = [0i16; MAX_TB];
+            levels[pos(2)] = -1;
+            levels[pos(next)] = sign;
+            levels[pos(10)] = 2;
+            let mut coeff = levels.map(|level| i32::from(level) * 32);
+            coeff[pos(0)] = 128;
+            coeff[pos(1)] = -15;
+            coeff[pos(2)] = -1;
+            let tb = RdoqTb {
+                coeff: &coeff,
+                n: 4,
+                qp: 4,
+                bit_depth: 8,
+                scan,
+                scan_idx: 0,
+                lambda: 0.0,
+                scaling: None,
+                transform_skip: false,
+            };
+            let mut expected = levels;
+            if remove {
+                expected[pos(2)] = 0;
+            } else {
+                expected[pos(1)] = -1;
+            }
+            assert!(rd_sign_hiding_repair(&tb, &mut levels, &ctx, &p, 10));
+            assert_eq!(levels, expected);
+        }
+    }
+
+    #[test]
+    fn inter_skip_probe_matches_the_coded_block_flag() {
+        let ctx = ContextSet::init_islice(24);
+        let mut scratch = RdoqScratch::new();
+        let mut levels = [1i16; MAX_TB];
+        let mut coeff = [0i32; 64];
+        for (pos, value) in [(0, 950), (3, -650), (4, 1200), (29, -340)] {
+            coeff[pos] = value;
+        }
+        for (lambda, expected) in [(0.0, true), (1.0e8, false)] {
+            let tb = RdoqTb {
+                coeff: &coeff,
+                n: 8,
+                qp: 24,
+                bit_depth: 8,
+                scan: crate::dct::coeff_scan(3, 0),
+                scan_idx: 0,
+                lambda,
+                scaling: None,
+                transform_skip: false,
+            };
+            for is_luma in [false, true] {
+                let probe = rdoq_inter(&tb, is_luma, &ctx, &mut levels, &mut scratch, true);
+                let coded = rdoq_inter(&tb, is_luma, &ctx, &mut levels, &mut scratch, false);
+                assert_eq!(probe, expected);
+                assert_eq!(coded, levels[..64].iter().any(|&level| level != 0));
+                assert_eq!(probe, coded);
+            }
+        }
+    }
+
+    #[test]
+    fn sign_hiding_keeps_the_highest_legal_scan_position_on_ties() {
+        // QP 4 at 8 bits has a step of 32 for a 4x4 block. The first
+        // level is negative and the sum is even, so a repair is required.
+        for scan_idx in 0..=2 {
+            let scan = crate::dct::coeff_scan(2, scan_idx);
+            let pos = |i: usize| scan[i].0 * 4 + scan[i].1;
+            let mut levels = [0i16; MAX_TB];
+            let mut coeff = [0i32; MAX_TB];
+            // Both of these would have a larger error than the tied entries.
+            // Neither changing the hidden sign nor removing it is legal.
+            coeff[pos(0)] = 20;
+            coeff[pos(2)] = -16;
+            levels[pos(2)] = -1;
+            coeff[pos(5)] = -8;
+            coeff[pos(7)] = 40;
+            levels[pos(7)] = 1;
+            // No candidate beyond the last significant position is legal.
+            coeff[pos(8)] = 21;
+            let mut expected = levels;
+            expected[pos(7)] = 2;
+            sign_bit_hiding_hdq(&mut levels, &coeff, 4, scan, 4, 8, None, false);
+            assert_eq!(levels, expected);
         }
     }
 
@@ -2389,6 +2618,7 @@ pub(crate) fn quantized_tb_stats(
     let q_bits = 14 + (qp as i64) / 6 + (15 - bit_depth as i64 - log2n);
     let cs = CoeffScale::new(qp, scaling);
     let offset = 171i64 << (q_bits - 9); // intra, as quantize_impl_into
+    let first_nonzero = (1i64 << q_bits) - offset;
     let inv_scale = 1.0f32 / cs.q_scale as f32;
     let mut stats = QuantizedTbStats::default();
     let mut coeff_sse = 0.0f32;
@@ -2404,47 +2634,140 @@ pub(crate) fn quantized_tb_stats(
         };
         let error = (scaled - (level << q_bits)) as f32 * inv_scale;
         coeff_sse += error * error;
-        if level != 0 {
-            stats.nonzero += 1;
+        // Test the dead-zone threshold independently of the rounded level.
+        stats.nonzero += u32::from(scaled >= first_nonzero);
+        if scaled >= first_nonzero {
             stats.last = index;
-            stats.log_levels += if level < 16 {
-                LOG2_1P[level as usize]
-            } else {
-                (1.0 + level as f32).log2()
-            };
         }
+        // Zero contributes exactly 0.0. Include it in the lookup to avoid
+        // branching on significance for each coefficient.
+        stats.log_levels += if let Some(&bits) = LOG2_1P.get(level as usize) {
+            bits
+        } else {
+            (1.0 + level as f32).log2()
+        };
     }
     let gain_log2 = 15 - bit_depth as i32 - log2n as i32;
     stats.distortion = coeff_sse * 1.028 * (-2.0 * gain_log2 as f32).exp2();
     stats
 }
 
-#[derive(Clone, Copy)]
 struct FrozenTbCost {
+    positions: &'static [u16],
+    last_bits: LastSigBits,
+    sig_contexts: &'static SigCoeffContexts,
     is_luma: bool,
     /// RDOQ distortion weights (`rdoq_weights_for`); `None` is plain SSE.
     weights: Option<&'static [f32]>,
 }
 
-/// Weighted distortion of one coefficient group under the RDOQ model.
-fn group_dist(tb: &RdoqTb<'_>, levels: &[i16; MAX_TB], p: &FrozenTbCost, group: usize) -> f32 {
-    let n = tb.n;
-    let distortion = RdoqDistortion::new(n, tb.qp, tb.bit_depth);
-    let cs = CoeffScale::new(tb.qp, tb.scaling);
-    let mut dist = 0.0f32;
-    for &(row, col) in &tb.scan[group * 16..group * 16 + 16] {
-        let pos = row * n + col;
-        let w = p.weights.map_or(1.0, |w| w[pos]);
-        let level = levels[pos].unsigned_abs() as u32;
-        dist += distortion.coefficient_cost((tb.coeff[pos] as i64).abs(), level, cs.m(pos)) * w;
+/// First and last nonzero scan positions inside a coded coefficient group.
+#[inline]
+fn group_span(mask: u16) -> (usize, usize) {
+    debug_assert_ne!(mask, 0);
+    (
+        mask.trailing_zeros() as usize,
+        15 - mask.leading_zeros() as usize,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct GroupRate {
+    bits: f32,
+    c1: i32,
+    c1_idx: u32,
+    rice: u32,
+}
+
+impl GroupRate {
+    #[inline]
+    fn empty(rice: u32) -> Self {
+        Self {
+            bits: 0.0,
+            c1: 1,
+            c1_idx: 0,
+            rice,
+        }
     }
-    dist
+
+    fn new(
+        tb: &RdoqTb<'_>,
+        ctx: &ContextSet,
+        is_luma: bool,
+        group: usize,
+        last_group: usize,
+        prev_csbf: u8,
+        nonzero: bool,
+    ) -> Self {
+        let mut bits = 0.0;
+        if group != last_group && group != 0 {
+            let cg_ctx = 2 * usize::from(!is_luma) + usize::from(prev_csbf != 0);
+            bits += ctx.coded_sub_block_flag[cg_ctx].estimated_bits(u8::from(nonzero));
+        }
+        let rice = if ctx.persistent_rice {
+            persistent_rice_seed(ctx, is_luma, tb.transform_skip)
+        } else {
+            0
+        };
+        Self {
+            bits,
+            ..Self::empty(rice)
+        }
+    }
+
+    #[inline]
+    fn level_bits(self, abs_level: u32, ctx_set: usize, ctx: &ContextSet) -> f32 {
+        let Self {
+            c1, c1_idx, rice, ..
+        } = self;
+        debug_assert!(abs_level > 0);
+        const C1_FLAGS: u32 = 8;
+        // These levels code only a sign plus their Rice remainder.
+        if c1_idx >= C1_FLAGS {
+            return 1.0 + coeff_remaining_bits(abs_level - 1, rice);
+        }
+        let greater1 = ctx.coeff_abs_level_greater1[ctx_set * 4 + c1 as usize];
+        if abs_level == 1 {
+            return 1.0 + greater1.estimated_bits(0);
+        }
+        // The first level above one clears c1 for the rest of the group.
+        let has_greater2 = c1 != 0;
+        let base_level = 2 + u32::from(has_greater2);
+        let has_remainder = abs_level >= base_level;
+        let mut bits = 1.0; // sign bypass bin
+        if has_remainder {
+            bits += coeff_remaining_bits(abs_level - base_level, rice);
+        }
+        bits += greater1.estimated_bits(1);
+        if has_greater2 {
+            bits += ctx.coeff_abs_level_greater2[ctx_set].estimated_bits(u8::from(has_remainder));
+        }
+        bits
+    }
+
+    #[inline]
+    fn advance(&mut self, level: u32, persistent_rice: bool) {
+        if level > 1 {
+            // The adaptation threshold is at least the largest base level (3).
+            if level > (3 << self.rice) {
+                self.rice = (self.rice + 1).min(if persistent_rice {
+                    MAX_PERSISTENT_RICE
+                } else {
+                    4
+                });
+            }
+            self.c1 = 0;
+        } else if (1..3).contains(&self.c1) {
+            self.c1 += 1;
+        }
+        self.c1_idx += 1;
+    }
 }
 
 /// Rate of one coded-or-not coefficient group under the frozen context model:
 /// coded_sub_block_flag (where coded), significance flags, level bins and one
-/// sign bit per non-zero level, minus the hidden sign when `hide_signs` and the
-/// group is eligible. Returns the greater1 context carry for the next group.
+/// sign bit per non-zero level, minus the hidden sign if the group is
+/// eligible. Returns the greater1 context carry for the next group.
 #[allow(clippy::too_many_arguments)]
 fn price_group(
     tb: &RdoqTb<'_>,
@@ -2456,139 +2779,40 @@ fn price_group(
     last: usize,
     prev_csbf: u8,
     carry_c1_in: i32,
-    hide_signs: bool,
-    sig_bits: Option<&[[f32; 2]; 16]>,
+    nonzero: u16,
 ) -> (f32, i32) {
     const GROUP_SIZE: usize = 16;
-    const C1_FLAGS: u32 = 8;
-    let RdoqTb {
-        n, scan, scan_idx, ..
-    } = *tb;
     let is_luma = p.is_luma;
-    let log2_size = n.trailing_zeros();
+    let sig_indices = p.sig_contexts.group(group, prev_csbf);
     let group_start = group * GROUP_SIZE;
-    let has_nz = (0..GROUP_SIZE).any(|k| {
-        let (row, col) = scan[group_start + k];
-        levels[row * n + col] != 0
-    });
-    let mut bits = 0.0f32;
-    if group != last_group && group != 0 {
-        let cg_ctx = if is_luma {
-            (prev_csbf != 0) as usize
-        } else {
-            2 + (prev_csbf != 0) as usize
-        };
-        bits += ctx.coded_sub_block_flag[cg_ctx].estimated_bits(has_nz as u8);
+    let mut rate = GroupRate::new(tb, ctx, is_luma, group, last_group, prev_csbf, nonzero != 0);
+    let ctx_set = level_context_set(group, is_luma, carry_c1_in == 0);
+    if nonzero == 0 {
+        return (rate.bits, rate.c1);
     }
-    let mut ctx_set = if group == 0 || !is_luma {
-        0usize
-    } else {
-        2usize
-    };
-    if carry_c1_in == 0 {
-        ctx_set += 1;
-    }
-    let mut c1 = 1i32;
-    if !has_nz {
-        return (bits, c1);
-    }
-    let mut c1_idx = 0u32;
-    let mut c2_idx = 0u32;
-    let mut rice = if ctx.persistent_rice {
-        persistent_rice_seed(ctx, is_luma, tb.transform_skip)
-    } else {
-        0
-    };
-    let nnz_above_pos0 = (1..GROUP_SIZE).any(|k| {
-        let (row, col) = scan[group_start + k];
-        levels[row * n + col] != 0
-    });
-    let infer_pos0 = group != last_group && group != 0 && !nnz_above_pos0;
-    let mut first_nz_k = GROUP_SIZE;
-    let mut last_nz_k = 0usize;
+    let infer_pos0 = group != last_group && group != 0 && nonzero == 1;
 
-    for k in (0..GROUP_SIZE).rev() {
+    let top = (last - group_start).min(GROUP_SIZE - 1);
+    for k in (0..=top).rev() {
         let scan_pos = group_start + k;
-        if scan_pos > last {
-            continue;
-        }
-        let (row, col) = scan[scan_pos];
-        let pos = row * n + col;
+        let pos = p.positions[scan_pos] as usize;
         let level = levels[pos].unsigned_abs() as u32;
         let is_last = scan_pos == last;
         if !is_last && !(k == 0 && infer_pos0) {
-            bits += match sig_bits {
-                Some(t) => t[k][(level != 0) as usize],
-                None => {
-                    let sig_ctx = if ctx.transform_skip_context
-                        && (tb.transform_skip || ctx.transquant_bypass)
-                    {
-                        single_sig_coeff_ctx(is_luma)
-                    } else {
-                        sig_coeff_ctx(col, row, prev_csbf, log2_size, scan_idx, is_luma)
-                            .min(ctx.sig_coeff_flag.len() - 1)
-                    };
-                    ctx.sig_coeff_flag[sig_ctx].estimated_bits((level != 0) as u8)
-                }
-            };
+            let sig_ctx = sig_indices[k] as usize;
+            rate.bits += ctx.sig_coeff_flag[sig_ctx].estimated_bits(u8::from(level != 0));
         }
         if level == 0 {
             continue;
         }
-        first_nz_k = k;
-        last_nz_k = last_nz_k.max(k);
-        bits += rdoq_level_bits(level, ctx_set, c1, c1_idx, c2_idx, rice, is_luma, ctx);
-        let base_level = if c1_idx < C1_FLAGS {
-            2 + (c2_idx == 0) as u32
-        } else {
-            1
-        };
-        if level >= base_level && level > (3 << rice) {
-            rice = (rice + 1).min(if ctx.persistent_rice {
-                MAX_PERSISTENT_RICE
-            } else {
-                4
-            });
-        }
-        c1_idx += 1;
-        if level > 1 {
-            c1 = 0;
-            c2_idx += 1;
-        } else if (1..3).contains(&c1) {
-            c1 += 1;
-        }
+        rate.bits += rate.level_bits(level, ctx_set, ctx);
+        rate.advance(level, ctx.persistent_rice);
     }
-    if hide_signs && last_nz_k - first_nz_k >= 4 {
-        bits -= 1.0;
+    let (first, last) = group_span(nonzero);
+    if last - first >= 4 {
+        rate.bits -= 1.0;
     }
-    (bits, c1)
-}
-
-/// `prev_csbf` (right | below << 1) for every group up to `last_group`.
-fn group_csbf_neighbors(
-    tb: &RdoqTb<'_>,
-    levels: &[i16; MAX_TB],
-    last_group: usize,
-    prev_csbf: &mut [u8; 64],
-) {
-    let n = tb.n;
-    let sb_side = n / 4;
-    let sb_scan = crate::dct::sb_scan_for(n.trailing_zeros(), tb.scan_idx);
-    let mut group_flags = [0u8; 64];
-    for (group, &(sbx, sby)) in sb_scan.iter().enumerate().take(last_group + 1) {
-        let nz = (0..16).any(|k| {
-            let (row, col) = tb.scan[group * 16 + k];
-            levels[row * n + col] != 0
-        });
-        group_flags[sbx + sby * sb_side] = nz as u8;
-    }
-    for group in 0..=last_group {
-        let (sbx, sby) = sb_scan[group];
-        let grid = sbx + sby * sb_side;
-        let right = sbx + 1 < sb_side && group_flags[grid + 1] != 0;
-        let below = sby + 1 < sb_side && group_flags[grid + sb_side] != 0;
-        prev_csbf[group] = right as u8 | ((below as u8) << 1);
-    }
+    (rate.bits, rate.c1)
 }
 
 /// Candidates fully priced per group after proxy ranking. Measured (8 images,
@@ -2605,12 +2829,14 @@ const SBH_RD_TOP_M: usize = 4;
 /// with the lowest cost under the frozen context model. Only this group and
 /// the next lower group (through the greater1 context carry) and the last
 /// position can change cost, so those are the only parts repriced.
+/// Returns whether every group already satisfies sign hiding after repair.
 fn rd_sign_hiding_repair(
     tb: &RdoqTb<'_>,
     levels: &mut [i16; MAX_TB],
     ctx: &ContextSet,
     p: &FrozenTbCost,
-) {
+    mut last: usize,
+) -> bool {
     const GROUP_SIZE: usize = 16;
     let RdoqTb {
         coeff,
@@ -2621,54 +2847,64 @@ fn rd_sign_hiding_repair(
     } = *tb;
     let lambda = tb.lambda * rdoq_lambda_scale();
     let log2_size = n.trailing_zeros();
-    let num_coeffs = n * n;
     let cs = CoeffScale::new(tb.qp, tb.scaling);
-    let idx = |sp: usize| {
-        let (row, col) = scan[sp];
-        row * n + col
-    };
-    let Some(mut last) = (0..num_coeffs).rev().find(|&sp| levels[idx(sp)] != 0) else {
-        return;
-    };
+    let idx = |sp: usize| p.positions[sp] as usize;
     let last_group = last / GROUP_SIZE;
-    let mut prev_csbf = [0u8; 64];
-    group_csbf_neighbors(tb, levels, last_group, &mut prev_csbf);
-
-    // Entering greater1 carry per group from the pre-repair levels; groups are
-    // processed high to low and the carry is refreshed after each repair.
-    // The exit carry of a group is 0 exactly when it holds a level above 1
-    // (c1 drops to 0 and never recovers within the group); an empty group
-    // resets it to 1.
+    let sb_side = n / 4;
+    let groups = &crate::dct::sb_scan_for(log2_size, scan_idx)[..=last_group];
+    let mut coded = [false; 64];
+    let mut nonzero = [0u16; 64];
+    // At most 64 groups. Repairing one can change the rate of its
+    // neighbour, but cannot affect whether that neighbour needs repair.
+    let mut mismatches = 0u64;
     let mut carry_in = [1i32; 64];
+    let mut prev_csbf = [0u8; 64];
     let mut carry = 1i32;
-    for group in (0..=last_group).rev() {
+    for (group, &(sbx, sby)) in groups.iter().enumerate().rev() {
         carry_in[group] = carry;
         let gs = group * GROUP_SIZE;
-        carry = (!(0..GROUP_SIZE).any(|k| levels[idx(gs + k)].unsigned_abs() > 1)) as i32;
+        let mut mask = 0u16;
+        let mut sum = 0i32;
+        let mut max = 0u16;
+        for k in 0..GROUP_SIZE {
+            let level = levels[idx(gs + k)];
+            mask |= u16::from(level != 0) << k;
+            sum += i32::from(level);
+            max = max.max(level.unsigned_abs());
+        }
+        nonzero[group] = mask;
+        if mask != 0 {
+            let (first, last) = group_span(mask);
+            if last - first >= 4 && i32::from(levels[idx(gs + first)] < 0) != (sum & 1) {
+                mismatches |= 1 << group;
+            }
+        }
+        // All scan orders visit right and lower neighbours first in reverse.
+        let grid = sbx + sby * sb_side;
+        let right = sbx + 1 < sb_side && coded[grid + 1];
+        let below = sby + 1 < sb_side && coded[grid + sb_side];
+        prev_csbf[group] = u8::from(right) | (u8::from(below) << 1);
+        coded[grid] = mask != 0;
+        // A level above one sets c1 to zero for the rest of the group.
+        carry = i32::from(max <= 1);
     }
 
-    for group in (0..=last_group).rev() {
+    let last_rate = |sp| {
+        let (row, col) = scan[sp];
+        p.last_bits.bits(col, row)
+    };
+
+    let mut repaired_all = true;
+    while mismatches != 0 {
+        let group = 63 - mismatches.leading_zeros() as usize;
+        mismatches ^= 1 << group;
         let gs = group * GROUP_SIZE;
-        let span = |levels: &[i16; MAX_TB]| -> Option<(usize, usize)> {
-            let first = (0..GROUP_SIZE).find(|&k| levels[idx(gs + k)] != 0)?;
-            let last = (0..GROUP_SIZE).rev().find(|&k| levels[idx(gs + k)] != 0)?;
-            Some((first, last))
-        };
-        let parity_ok = |levels: &[i16; MAX_TB], first: usize, last: usize| -> bool {
-            let sum: i32 = (first..=last).map(|k| levels[idx(gs + k)] as i32).sum();
-            (levels[idx(gs + first)] < 0) as i32 == (sum & 1)
-        };
-        let Some((first_k, last_k)) = span(levels) else {
-            continue;
-        };
-        if last_k - first_k < 4 || parity_ok(levels, first_k, last_k) {
-            continue;
-        }
+        let mask = nonzero[group];
+        let (first_k, last_k) = group_span(mask);
         // The next lower group's cost depends on this group only through
         // whether the greater1 carry is zero. Only a candidate that flips the
         // carry class pays the difference, priced lazily once per group.
-        let lower_coded =
-            group > 0 && (0..GROUP_SIZE).any(|k| levels[idx(gs - GROUP_SIZE + k)] != 0);
+        let lower_coded = group > 0 && nonzero[group - 1] != 0;
         let base_carry_zero = group > 0 && carry_in[group - 1] == 0;
         let mut lower_delta: Option<f32> = None;
         let mut lower_bits_delta = |levels: &[i16; MAX_TB], carry_out: i32| -> f32 {
@@ -2687,8 +2923,7 @@ fn rd_sign_hiding_repair(
                         last,
                         prev_csbf[group - 1],
                         carry,
-                        true,
-                        None,
+                        nonzero[group - 1],
                     )
                     .0
                 };
@@ -2702,156 +2937,146 @@ fn rd_sign_hiding_repair(
             GROUP_SIZE - 1
         };
         let mut sig_bits = [[0f32; 2]; GROUP_SIZE];
-        for (k, sb) in sig_bits.iter_mut().enumerate() {
-            let (row, col) = scan[gs + k];
-            let c = if ctx.transform_skip_context && (tb.transform_skip || ctx.transquant_bypass) {
-                single_sig_coeff_ctx(p.is_luma)
-            } else {
-                sig_coeff_ctx(col, row, prev_csbf[group], log2_size, scan_idx, p.is_luma)
-                    .min(ctx.sig_coeff_flag.len() - 1)
-            };
-            *sb = [
-                ctx.sig_coeff_flag[c].estimated_bits(0),
-                ctx.sig_coeff_flag[c].estimated_bits(1),
-            ];
-        }
-
-        // Per-position base state: weighted distortion, and the level-coding
-        // state entering each position, so one candidate can be priced
-        // approximately in O(1) (own significance and level bins only).
+        let sig_indices = p.sig_contexts.group(group, prev_csbf[group]);
         let distortion = RdoqDistortion::new(n, tb.qp, tb.bit_depth);
-        let mut weight = [1f32; GROUP_SIZE];
+        // Cache each edit's distortion separately from the ranking tuple
+        // so the shortlist can reuse it without changing tie ordering.
+        let mut edited_dist = [[0.0; 2]; GROUP_SIZE];
         let mut dist_k = [0f32; GROUP_SIZE];
         let mut lv = [0i16; GROUP_SIZE];
-        for k in 0..GROUP_SIZE {
-            let (row, col) = scan[gs + k];
-            let pos = row * n + col;
-            weight[k] = p.weights.map_or(1.0, |w| w[pos]);
-            lv[k] = levels[pos];
-            dist_k[k] = distortion.coefficient_cost(
-                (coeff[pos] as i64).abs(),
-                lv[k].unsigned_abs() as u32,
-                cs.m(pos),
-            ) * weight[k];
-        }
-        let base_sum: i32 = lv.iter().map(|&l| l as i32).sum();
-        let mut ctx_set = if group == 0 || !p.is_luma {
-            0usize
-        } else {
-            2usize
-        };
-        if carry_in[group] == 0 {
-            ctx_set += 1;
-        }
-        let rice0 = if ctx.persistent_rice {
-            persistent_rice_seed(ctx, p.is_luma, tb.transform_skip)
-        } else {
-            0
-        };
-        // (c1, c1_idx, c2_idx, rice) entering position k.
-        let mut state_in = [(1i32, 0u32, 0u32, rice0); GROUP_SIZE];
-        {
-            let (mut c1, mut c1_idx, mut c2_idx, mut rice) = (1i32, 0u32, 0u32, rice0);
-            for k in (0..GROUP_SIZE).rev() {
-                state_in[k] = (c1, c1_idx, c2_idx, rice);
-                let level = lv[k].unsigned_abs() as u32;
-                if level == 0 {
-                    continue;
-                }
-                let base_level = if c1_idx < 8 {
-                    2 + (c2_idx == 0) as u32
-                } else {
-                    1
-                };
-                if level >= base_level && level > (3 << rice) {
-                    rice = (rice + 1).min(if ctx.persistent_rice {
-                        MAX_PERSISTENT_RICE
-                    } else {
-                        4
-                    });
-                }
-                c1_idx += 1;
-                if level > 1 {
-                    c1 = 0;
-                    c2_idx += 1;
-                } else if (1..3).contains(&c1) {
-                    c1 += 1;
-                }
-            }
-        }
-        let own_bits = |k: usize, level: i16| -> f32 {
-            let level = level.unsigned_abs() as u32;
-            let coded_sig = !(group == last_group && k == last_k)
-                && !(k == 0
-                    && group != last_group
-                    && group != 0
-                    && (1..GROUP_SIZE).all(|j| lv[j] == 0));
-            let mut b = if coded_sig {
-                sig_bits[k][(level != 0) as usize]
-            } else {
-                0.0
-            };
-            if level != 0 {
-                let (c1, c1_idx, c2_idx, rice) = state_in[k];
-                b += rdoq_level_bits(level, ctx_set, c1, c1_idx, c2_idx, rice, p.is_luma, ctx);
-            }
-            b
-        };
-
-        // Enumerate legal single ±1 changes with a proxy cost.
+        let ctx_set = level_context_set(group, p.is_luma, carry_in[group] == 0);
+        let mut rate = GroupRate::new(
+            tb,
+            ctx,
+            p.is_luma,
+            group,
+            last_group,
+            prev_csbf[group],
+            true,
+        );
+        let mut rate_in = [rate; GROUP_SIZE];
         let mut cands: [(f32, u8, i16); 2 * GROUP_SIZE] = [(0.0, 0, 0); 2 * GROUP_SIZE];
-        let mut ncand = 0usize;
-        for k in 0..=search_top {
+        let mut start = cands.len();
+        let negative = levels[idx(gs + first_k)] < 0;
+        // Price ±1 edits with the rate state already available at k.
+        // Fill backwards so selection still sees increasing scan order
+        // with +1 before -1, including when proxy costs tie.
+        for k in (0..GROUP_SIZE).rev() {
             let pos = idx(gs + k);
-            let old = lv[k];
-            for dir in [1i32, -1] {
-                let new = if old == 0 {
-                    if dir < 0 {
-                        continue;
-                    }
-                    if coeff[pos] < 0 { -1 } else { 1 }
+            let old = levels[pos];
+            lv[k] = old;
+            let magnitude = old.unsigned_abs() as u32;
+            let w = p.weights.map_or(1.0, |w| w[pos]);
+            let c = coeff[pos];
+            let m = cs.m(pos);
+            let dist = |level: u32| distortion.coefficient_cost(i64::from(c).abs(), level, m) * w;
+            dist_k[k] = dist(magnitude);
+            if k > search_top {
+                continue;
+            }
+            let sig = ctx.sig_coeff_flag[sig_indices[k] as usize];
+            let flags = [sig.estimated_bits(0), sig.estimated_bits(1)];
+            sig_bits[k] = flags;
+            rate_in[k] = rate;
+            // The span is at least four, so position zero isn't inferred.
+            let coded_sig = gs + k != last;
+            let sig0 = if coded_sig { flags[0] } else { 0.0 };
+            let sig1 = if coded_sig { flags[1] } else { 0.0 };
+            let old_sig = if old == 0 { sig0 } else { sig1 };
+            let old_bits = if old == 0 {
+                0.0
+            } else {
+                rate.level_bits(magnitude, ctx_set, ctx)
+            };
+            let mut add = |new: i16| {
+                let level = u32::from(new.unsigned_abs());
+                let new_bits = if new == 0 {
+                    sig0
                 } else {
-                    let m = old.unsigned_abs() as i32 + dir;
-                    if m > i16::MAX as i32 {
-                        continue;
-                    }
-                    if old < 0 { -m as i16 } else { m as i16 }
+                    sig1 + rate.level_bits(level, ctx_set, ctx)
                 };
-                // Span and parity after the change.
-                let (f, l) = if old == 0 {
-                    (first_k.min(k), last_k.max(k))
-                } else if new == 0 && (k == first_k || k == last_k) {
-                    let f = (0..GROUP_SIZE).find(|&j| j != k && lv[j] != 0);
-                    let l = (0..GROUP_SIZE).rev().find(|&j| j != k && lv[j] != 0);
-                    match (f, l) {
-                        (Some(f), Some(l)) => (f, l),
-                        _ => continue,
-                    }
-                } else {
-                    (first_k, last_k)
-                };
-                let sum = base_sum + (new as i32 - old as i32);
-                let first_level = if f == k { new } else { lv[f] };
-                let legal = l - f < 4 || ((first_level < 0) as i32 == (sum & 1));
-                if !legal {
-                    continue;
+                let changed = dist(level);
+                edited_dist[k][usize::from(level > magnitude)] = changed;
+                let dd = changed - dist_k[k];
+                let dr = new_bits - (old_sig + old_bits);
+                start -= 1;
+                cands[start] = (dd + lambda * dr, k as u8, new);
+            };
+            // Every ±1 edit flips parity. Only moving the first nonzero
+            // can change the sign that must agree with that parity.
+            if old == 0 {
+                if k >= first_k || (c < 0) == negative {
+                    add(if c < 0 { -1 } else { 1 });
                 }
-                let dd = distortion.coefficient_cost(
-                    (coeff[pos] as i64).abs(),
-                    new.unsigned_abs() as u32,
-                    cs.m(pos),
-                ) * weight[k]
-                    - dist_k[k];
-                let dr = own_bits(k, new) - own_bits(k, old);
-                cands[ncand] = (dd + lambda * dr, k as u8, new);
-                ncand += 1;
+            } else {
+                let sign = old.signum();
+                let can_remove_first = || {
+                    let (f, l) = group_span(mask & !(1 << k));
+                    l - f < 4 || (lv[f] < 0) == negative
+                };
+                if k != first_k || magnitude != 1 || can_remove_first() {
+                    add(old - sign);
+                }
+                if magnitude < i16::MAX as u32 {
+                    add(old + sign);
+                }
+            }
+            rate.bits += old_sig;
+            if old != 0 {
+                rate.bits += old_bits;
+                rate.advance(magnitude, ctx.persistent_rice);
             }
         }
-        let cands = &mut cands[..ncand];
+        let mut prefix_dist = [0f32; GROUP_SIZE + 1];
+        for k in 0..GROUP_SIZE {
+            prefix_dist[k + 1] = prefix_dist[k] + dist_k[k];
+        }
+        let cands = &mut cands[start..];
         if cands.len() > SBH_RD_TOP_M {
             cands.select_nth_unstable_by(SBH_RD_TOP_M - 1, |a, b| a.0.total_cmp(&b.0));
         }
         let n_full = cands.len().min(SBH_RD_TOP_M);
+
+        // An edit reuses the unchanged high positions. The lower positions
+        // already live in scan order, and only the first or final replayed
+        // position can have an inferred significance flag.
+        let replay_rate = |k: usize, new: i16, last_rel: usize, candidate_mask: u16| {
+            let mut rate = rate_in[k];
+            let add_level = |r: &mut GroupRate, level: u32| {
+                r.bits += r.level_bits(level, ctx_set, ctx);
+                r.advance(level, ctx.persistent_rice);
+            };
+            let top = last_rel.min(k);
+            let infer_pos0 = group != last_group && group != 0 && candidate_mask == 1;
+            let level = u32::from(if top == k { new } else { lv[top] }.unsigned_abs());
+            if top != last_rel && !(top == 0 && infer_pos0) {
+                rate.bits += sig_bits[top][usize::from(level != 0)];
+            }
+            if level != 0 {
+                add_level(&mut rate, level);
+            }
+            let first_coded = usize::from(infer_pos0 && top != 0);
+            for (&level, sig) in lv[first_coded..top]
+                .iter()
+                .zip(&sig_bits[first_coded..top])
+                .rev()
+            {
+                if level == 0 {
+                    rate.bits += sig[0];
+                } else {
+                    rate.bits += sig[1];
+                    add_level(&mut rate, u32::from(level.unsigned_abs()));
+                }
+            }
+            if first_coded != 0 {
+                add_level(&mut rate, u32::from(lv[0].unsigned_abs()));
+            }
+            let (first, last) = group_span(candidate_mask);
+            if last - first >= 4 {
+                rate.bits -= 1.0;
+            }
+            (rate.bits, rate.c1)
+        };
 
         // Full pricing of the shortlisted candidates under the group model.
         let mut best_cost = f32::MAX;
@@ -2859,41 +3084,26 @@ fn rd_sign_hiding_repair(
         for &(_, k, new) in cands[..n_full].iter() {
             let k = k as usize;
             let pos = idx(gs + k);
-            let old = levels[pos];
-            levels[pos] = new;
+            let candidate_mask = (mask & !(1 << k)) | (u16::from(new != 0) << k);
             let new_last = if group == last_group {
-                gs + (0..GROUP_SIZE)
-                    .rev()
-                    .find(|&j| levels[idx(gs + j)] != 0)
-                    .unwrap()
+                gs + group_span(candidate_mask).1
             } else {
                 last
             };
-            let (bits_g, carry_out) = price_group(
-                tb,
-                levels,
-                ctx,
-                p,
-                group,
-                last_group,
-                new_last,
-                prev_csbf[group],
-                carry_in[group],
-                true,
-                Some(&sig_bits),
-            );
-            let mut bits = bits_g;
-            {
-                let (row, col) = scan[new_last];
-                bits += last_sig_bits(ctx, col, row, log2_size, scan_idx, p.is_luma);
-            }
+            let (bits_g, carry_out) = replay_rate(k, new, new_last - gs, candidate_mask);
+            let mut bits = bits_g + last_rate(new_last);
             bits += lower_bits_delta(levels, carry_out);
-            let cost = group_dist(tb, levels, p, group) + lambda * bits;
+            let changed = edited_dist[k][usize::from(new.unsigned_abs() > lv[k].unsigned_abs())];
+            // Use the cached terms in the original floating-point addition
+            // order, substituting only the changed coefficient's distortion.
+            let dist = dist_k[k + 1..]
+                .iter()
+                .fold(prefix_dist[k] + changed, |sum, &term| sum + term);
+            let cost = dist + lambda * bits;
             if cost < best_cost {
                 best_cost = cost;
                 best = Some((pos, new, new_last, carry_out));
             }
-            levels[pos] = old;
         }
         if let Some((pos, new, new_last, carry_out)) = best {
             levels[pos] = new;
@@ -2901,6 +3111,9 @@ fn rd_sign_hiding_repair(
             if group > 0 {
                 carry_in[group - 1] = carry_out;
             }
+        } else {
+            repaired_all = false;
         }
     }
+    repaired_all
 }
