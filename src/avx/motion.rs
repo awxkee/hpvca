@@ -185,7 +185,9 @@ pub(crate) fn interpolate_sse41<const N: usize>(
                 // Horizontal pass into 16-bit rows. A row's 4-sample tail is
                 // stored as eight; the spill is overwritten by the next row,
                 // or lands in the padding.
-                rows.resize(w * wh + 8, 0);
+                if rows.len() < w * wh + 8 {
+                    rows.resize(w * wh + 8, 0);
+                }
                 let mid = rows.as_mut_ptr();
                 let down = _mm_cvtsi32_si128(shift1 as i32);
                 for r in 0..wh {
@@ -379,7 +381,9 @@ pub(crate) unsafe fn interpolate_avx2<const N: usize>(
             (None, Some(fv)) => (win, stride, stride, fv, shift),
             (Some(fh), Some(fv)) => {
                 let wh = h + N - 1;
-                rows.resize(w * wh, 0);
+                if rows.len() < w * wh {
+                    rows.resize(w * wh, 0);
+                }
                 filter_pass(
                     win,
                     stride,
