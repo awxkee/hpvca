@@ -55,10 +55,26 @@ unsafe fn dot<const N: usize>(
     (lo, hi)
 }
 
+/// First pass over 8-bit samples. The absolute tap sum is at most 112,
+/// so even a partial sum fits i16 (112 × 255 = 28560). The second pass
+/// over these signed intermediates still needs the widening dot product.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn dot8<const N: usize>(base: *const i16, step: usize, taps: &[i16; N]) -> int16x8_t {
+    let mut sum = vdupq_n_s16(0);
+    for (i, &tap) in taps.iter().enumerate() {
+        // SAFETY: same window and tap positions as in `dot`.
+        let v = unsafe { vld1q_s16(base.add(i * step)) };
+        sum = vmlaq_n_s16(sum, v, tap);
+    }
+    sum
+}
+
 /// The rounding that turns filter sums into samples (weighted) or into the
 /// intermediates of bi-prediction.
 struct Finish {
     intermediate: bool,
+    plain: bool,
     /// Negated right shift bringing a filter sum to the 14-bit intermediate.
     pre: int32x4_t,
     weight: int32x4_t,
@@ -80,6 +96,7 @@ impl Finish {
         let log2_wd = weight.log2_denom + 14 - u32::from(bit_depth);
         Finish {
             intermediate,
+            plain: rounding == Rounding::PLAIN,
             pre: vdupq_n_s32(-(pre_shift as i32)),
             weight: vdupq_n_s32(weight.w),
             round: vdupq_n_s32(1 << (log2_wd - 1)),
@@ -92,6 +109,12 @@ impl Finish {
     #[inline]
     #[target_feature(enable = "neon")]
     fn half(&self, sum: int32x4_t) -> uint16x4_t {
+        // With unit weight, truncation followed by rounded shift is
+        // exactly one rounded shift by the sum of the shift counts.
+        if self.plain {
+            let v = vrshlq_s32(sum, vaddq_s32(self.pre, self.post));
+            return vqmovun_s32(vminq_s32(v, self.max));
+        }
         let v = vshlq_s32(sum, self.pre);
         if self.intermediate {
             // An `i16` bit pattern per lane.
@@ -155,20 +178,32 @@ pub(crate) fn interpolate_neon<const N: usize>(
     // and its padding.
     unsafe {
         match (horizontal.map(narrow), vertical.map(narrow)) {
-            (Some(fh), None) => {
-                let finish = Finish::new(shift1, bit_depth, rounding);
-                for r in 0..h {
-                    for c in (0..w).step_by(8) {
-                        let sums = dot(win.add(r * stride + c), 1, &fh);
-                        finish.store(sums, dst.add(r * w + c), w - c);
+            (Some(f), None) | (None, Some(f)) => {
+                let step = if horizontal.is_some() { 1 } else { stride };
+                if bit_depth == 8 && matches!(rounding, Rounding::PLAIN | Rounding::Intermediate) {
+                    for r in 0..h {
+                        for c in (0..w).step_by(8) {
+                            let sum = dot8(win.add(r * stride + c), step, &f);
+                            let samples = if rounding == Rounding::Intermediate {
+                                let v = vsubq_s16(sum, vdupq_n_s16(MID_OFFSET as i16));
+                                vreinterpretq_u16_s16(v)
+                            } else {
+                                vmovl_u8(vqrshrun_n_s16::<6>(sum))
+                            };
+                            let at = dst.add(r * w + c);
+                            if w - c >= 8 {
+                                vst1q_u16(at, samples);
+                            } else {
+                                vst1_u16(at, vget_low_u16(samples));
+                            }
+                        }
                     }
+                    return;
                 }
-            }
-            (None, Some(fv)) => {
                 let finish = Finish::new(shift1, bit_depth, rounding);
                 for r in 0..h {
                     for c in (0..w).step_by(8) {
-                        let sums = dot(win.add(r * stride + c), stride, &fv);
+                        let sums = dot(win.add(r * stride + c), step, &f);
                         finish.store(sums, dst.add(r * w + c), w - c);
                     }
                 }
@@ -178,16 +213,23 @@ pub(crate) fn interpolate_neon<const N: usize>(
                 // Horizontal pass into 16-bit rows. A row's 4-sample tail is
                 // stored as eight; the spill is overwritten by the next row,
                 // or lands in the padding.
-                rows.resize(w * wh + 8, 0);
+                if rows.len() < w * wh + 8 {
+                    rows.resize(w * wh + 8, 0);
+                }
                 let mid = rows.as_mut_ptr();
                 let down = vdupq_n_s32(-(shift1 as i32));
                 for r in 0..wh {
                     for c in (0..w).step_by(8) {
-                        let (lo, hi) = dot(win.add(r * stride + c), 1, &fh);
-                        let v = vcombine_s16(
-                            vmovn_s32(vshlq_s32(lo, down)),
-                            vmovn_s32(vshlq_s32(hi, down)),
-                        );
+                        let base = win.add(r * stride + c);
+                        let v = if bit_depth == 8 {
+                            dot8(base, 1, &fh)
+                        } else {
+                            let (lo, hi) = dot(base, 1, &fh);
+                            vcombine_s16(
+                                vmovn_s32(vshlq_s32(lo, down)),
+                                vmovn_s32(vshlq_s32(hi, down)),
+                            )
+                        };
                         vst1q_s16(mid.add(r * w + c), v);
                     }
                 }

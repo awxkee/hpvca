@@ -61,24 +61,30 @@ impl Lowres {
             visible_h.next_multiple_of(BLOCK),
         );
         let shift = 2 + u32::from(yuv.bit_depth.bits()) - 8;
-        let mut data = Vec::<u8>::with_capacity(width * height);
+        let mut data = vec![0; width * height];
         for r in 0..visible_h {
             let top = &yuv.y[2 * r * w..][..w];
             let bottom = &yuv.y[(2 * r + 1).min(h - 1) * w..][..w];
-            for c in 0..visible_w {
-                let (c0, c1) = (2 * c, (2 * c + 1).min(w - 1));
-                let sum = u32::from(top[c0])
-                    + u32::from(top[c1])
-                    + u32::from(bottom[c0])
-                    + u32::from(bottom[c1]);
-                data.push(((sum + (1 << (shift - 1))) >> shift).min(255) as u8);
+            let dst = &mut data[r * width..][..width];
+            let avg = |sum: u32| ((sum + (1 << (shift - 1))) >> shift).min(255) as u8;
+            // Pair adjacent samples in the visible row, leaving an odd
+            // final column to repeat its edge sample.
+            for ((v, &[a, b]), &[c, d]) in dst
+                .iter_mut()
+                .zip(top.as_chunks::<2>().0)
+                .zip(bottom.as_chunks::<2>().0)
+            {
+                *v = avg(u32::from(a) + u32::from(b) + u32::from(c) + u32::from(d));
             }
-            let last = data[data.len() - 1];
-            data.resize((r + 1) * width, last);
+            if !w.is_multiple_of(2) {
+                dst[w / 2] = avg(2 * (u32::from(top[w - 1]) + u32::from(bottom[w - 1])));
+            }
+            let last = dst[visible_w - 1];
+            dst[visible_w..].fill(last);
         }
-        let last_row = (visible_h - 1) * width..visible_h * width;
-        for _ in visible_h..height {
-            data.extend_from_within(last_row.clone());
+        let (visible, padding) = data.split_at_mut(visible_h * width);
+        for dst in padding.chunks_exact_mut(width) {
+            dst.copy_from_slice(&visible[visible.len() - width..]);
         }
         Lowres {
             width,
@@ -163,124 +169,225 @@ fn row_sad(a: &[u8], b: &[u8]) -> u32 {
     }
 }
 
-/// Two eight-byte rows fill one PSADBW input. Keeping the four partial
-/// sums in SSE2 avoids the cost of assembling and reducing wider vectors
-/// from these short, strided rows.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn sad_8x8(a: &[u8], b: &[u8], stride: usize) -> u32 {
-    use std::arch::x86_64::*;
-    const { assert!(BLOCK == 8) }
-    assert!(stride <= (usize::MAX - 8) / 7);
-    let span = 7 * stride + 8;
-    assert!(a.len() >= span && b.len() >= span);
-    // SAFETY: SSE2 is available on x86-64. Each pair starts on row
-    // 0, 2, 4 or 6, and both slices contain eight bytes through row 7.
-    unsafe {
-        let load = |src: &[u8], row: usize| {
-            let p = src.as_ptr().add(row * stride);
-            _mm_unpacklo_epi64(
-                _mm_loadl_epi64(p.cast()),
-                _mm_loadl_epi64(p.add(stride).cast()),
-            )
-        };
-        let pair = |row| _mm_sad_epu8(load(a, row), load(b, row));
-        let sum = _mm_add_epi32(
-            _mm_add_epi32(pair(0), pair(2)),
-            _mm_add_epi32(pair(4), pair(6)),
-        );
-        _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128::<8>(sum))) as u32
+/// Reference for the diamond search. Extend once per analysis, including
+/// the one extra sample used by half- and quarter-sample refinement.
+struct SearchPlane {
+    data: Vec<u8>,
+    stride: usize,
+}
+
+impl SearchPlane {
+    const PAD: usize = RANGE as usize + 1;
+
+    fn new(prev: &Lowres) -> Self {
+        let (w, h) = (prev.width, prev.height);
+        let stride = w + 2 * Self::PAD;
+        let mut data = vec![0; stride * (h + 2 * Self::PAD)];
+        let top = stride * Self::PAD;
+        for (dst, src) in data[top..]
+            .chunks_exact_mut(stride)
+            .zip(prev.data.chunks_exact(w))
+        {
+            dst[..Self::PAD].fill(src[0]);
+            dst[Self::PAD..Self::PAD + w].copy_from_slice(src);
+            dst[Self::PAD + w..].fill(src[w - 1]);
+        }
+        let (above, rest) = data.split_at_mut(top);
+        let (middle, below) = rest.split_at_mut(stride * h);
+        for row in above.chunks_exact_mut(stride) {
+            row.copy_from_slice(&middle[..stride]);
+        }
+        for row in below.chunks_exact_mut(stride) {
+            row.copy_from_slice(&middle[middle.len() - stride..]);
+        }
+        Self { data, stride }
+    }
+
+    #[inline]
+    fn block(&self, x: usize, y: usize, dx: i32, dy: i32) -> &[u8] {
+        let rx = (x as i32 + Self::PAD as i32 + dx) as usize;
+        let ry = (y as i32 + Self::PAD as i32 + dy) as usize;
+        &self.data[ry * self.stride + rx..]
     }
 }
 
 /// SAD between the block of `cur` at (`x`, `y`) and the block of `reference`
 /// displaced by (`dx`, `dy`); samples outside `reference` repeat its border.
-fn block_sad(cur: &Lowres, reference: &[u8], x: usize, y: usize, dx: i32, dy: i32) -> u32 {
-    let (w, h) = (cur.width as i32, cur.height as i32);
-    let (rx, ry) = (x as i32 + dx, y as i32 + dy);
-    let inside = rx >= 0 && ry >= 0 && rx + BLOCK as i32 <= w && ry + BLOCK as i32 <= h;
-    #[cfg(target_arch = "x86_64")]
-    if inside {
-        return sad_8x8(
-            &cur.data[y * cur.width + x..],
-            &reference[ry as usize * cur.width + rx as usize..],
-            cur.width,
-        );
-    }
-    let mut sad = 0u32;
-    for r in 0..BLOCK {
-        let a = &cur.data[(y + r) * cur.width + x..][..BLOCK];
-        if inside {
-            let b = &reference[(ry as usize + r) * cur.width + rx as usize..][..BLOCK];
-            sad += row_sad(a, b);
-        } else {
-            let line = (ry + r as i32).clamp(0, h - 1) as usize * cur.width;
-            for (c, &p) in a.iter().enumerate() {
-                let q = reference[line + (rx + c as i32).clamp(0, w - 1) as usize];
-                sad += u32::from(p.abs_diff(q));
+fn block_sad(cur: &Lowres, reference: &SearchPlane, x: usize, y: usize, dx: i32, dy: i32) -> u32 {
+    let a = &cur.data[y * cur.width + x..];
+    let b = reference.block(x, y, dx, dy);
+
+    let (stride, pitch) = (cur.width, reference.stride);
+    const { assert!(BLOCK == 8) }
+    assert!(stride <= (usize::MAX - 8) / 7 && pitch <= (usize::MAX - 8) / 7);
+    assert!(a.len() >= 7 * stride + 8 && b.len() >= 7 * pitch + 8);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is available on AArch64 and each row holds eight bytes.
+        unsafe {
+            let mut sums = vdupq_n_u16(0);
+            for r in 0..8 {
+                sums = vabal_u8(
+                    sums,
+                    vld1_u8(a.as_ptr().add(r * stride)),
+                    vld1_u8(b.as_ptr().add(r * pitch)),
+                );
             }
+            u32::from(vaddvq_u16(sums))
         }
     }
-    sad
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // Two eight-byte rows fill one PSADBW input.
+        // SAFETY: SSE2 is available on x86-64. Each pair starts on row
+        // 0, 2, 4 or 6, and both slices contain eight bytes through row 7.
+        unsafe {
+            let load = |src: &[u8], row: usize, stride: usize| {
+                let p = src.as_ptr().add(row * stride);
+                _mm_unpacklo_epi64(
+                    _mm_loadl_epi64(p.cast()),
+                    _mm_loadl_epi64(p.add(stride).cast()),
+                )
+            };
+            let pair = |row| _mm_sad_epu8(load(a, row, stride), load(b, row, pitch));
+            let sum = _mm_add_epi32(
+                _mm_add_epi32(pair(0), pair(2)),
+                _mm_add_epi32(pair(4), pair(6)),
+            );
+            _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128::<8>(sum))) as u32
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        (0..BLOCK)
+            .map(|r| row_sad(&a[r * stride..], &b[r * pitch..]))
+            .sum()
+    }
 }
 
 /// [`block_sad`] for a displacement in quarter samples, the reference
 /// interpolated bilinearly. Half-resolution pictures are too coarse for a
 /// whole-sample match to stand for real motion: a pan of an odd number of
 /// luma samples lands between their samples.
-fn block_sad_quarter(cur: &Lowres, reference: &[u8], x: usize, y: usize, qx: i32, qy: i32) -> u32 {
+fn block_sad_quarter(
+    cur: &Lowres,
+    reference: &SearchPlane,
+    x: usize,
+    y: usize,
+    qx: i32,
+    qy: i32,
+) -> u32 {
     let (fx, fy) = ((qx & 3) as u32, (qy & 3) as u32);
     if fx == 0 && fy == 0 {
         return block_sad(cur, reference, x, y, qx >> 2, qy >> 2);
     }
-    let (w, h) = (cur.width as i32, cur.height as i32);
-    let (rx, ry) = (x as i32 + (qx >> 2), y as i32 + (qy >> 2));
-    // Every sample the block reads, one more column and row than it has,
-    // lies inside the reference: no border to repeat.
-    let reach = BLOCK as i32 + 1;
-    if rx >= 0 && ry >= 0 && rx + reach <= w && ry + reach <= h {
+    let b = reference.block(x, y, qx >> 2, qy >> 2);
+    // Horizontal filtering reads one extra column, vertical one extra row.
+    // The weighted sum is at most 16 * 255. Round only after both axes.
+    const { assert!(BLOCK == 8) }
+    let a = &cur.data[y * cur.width + x..];
+    let (stride, pitch) = (cur.width, reference.stride);
+    assert!(stride <= (usize::MAX - 8) / 7 && pitch <= (usize::MAX - 9) / 8);
+    assert!(a.len() >= 7 * stride + 8 && b.len() >= 8 * pitch + 9);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is available on AArch64. The checks above cover
+        // an 8x8 source and all eight-byte loads from the 9x9 reference.
+        unsafe {
+            let mut sad = vdupq_n_u16(0);
+            let horizontal = |r: usize| {
+                let row = b.as_ptr().add(r * pitch);
+                vmlal_u8(
+                    vmull_u8(vld1_u8(row), vdup_n_u8((4 - fx) as u8)),
+                    vld1_u8(row.add(1)),
+                    vdup_n_u8(fx as u8),
+                )
+            };
+            let mut top = horizontal(0);
+            for r in 0..8 {
+                let bottom = horizontal(r + 1);
+                let pred = vrshrn_n_u16::<4>(vmlaq_n_u16(
+                    vmulq_n_u16(top, (4 - fy) as u16),
+                    bottom,
+                    fy as u16,
+                ));
+                sad = vabal_u8(sad, vld1_u8(a.as_ptr().add(r * stride)), pred);
+                top = bottom;
+            }
+            u32::from(vaddvq_u16(sad))
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is available on x86-64. The checks above cover
+        // an 8x8 source and all eight-byte loads from the 9x9 reference.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let mut sad = zero;
+            let horizontal = |r: usize| {
+                let row = b.as_ptr().add(r * pitch);
+                let left = _mm_unpacklo_epi8(_mm_loadl_epi64(row.cast()), zero);
+                let right = _mm_unpacklo_epi8(_mm_loadl_epi64(row.add(1).cast()), zero);
+                _mm_add_epi16(
+                    _mm_mullo_epi16(left, _mm_set1_epi16((4 - fx) as i16)),
+                    _mm_mullo_epi16(right, _mm_set1_epi16(fx as i16)),
+                )
+            };
+            let mut top = horizontal(0);
+            for r in 0..8 {
+                let bottom = horizontal(r + 1);
+                let sum = _mm_add_epi16(
+                    _mm_mullo_epi16(top, _mm_set1_epi16((4 - fy) as i16)),
+                    _mm_mullo_epi16(bottom, _mm_set1_epi16(fy as i16)),
+                );
+                let pred = _mm_srli_epi16::<4>(_mm_add_epi16(sum, _mm_set1_epi16(8)));
+                sad = _mm_add_epi32(
+                    sad,
+                    _mm_sad_epu8(
+                        _mm_loadl_epi64(a.as_ptr().add(r * stride).cast()),
+                        _mm_packus_epi16(pred, zero),
+                    ),
+                );
+                top = bottom;
+            }
+            _mm_cvtsi128_si32(sad) as u32
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
         const SPAN: usize = BLOCK + 1;
         let (fx, fy) = (fx as u16, fy as u16);
         // Each reference row interpolated horizontally (16 times a sample
         // at most 255 still fits), then pairs of them vertically.
         let horizontal = |r: usize| -> [u16; BLOCK] {
-            let row: &[u8; SPAN] = reference[(ry as usize + r) * cur.width + rx as usize..][..SPAN]
+            let row: &[u8; SPAN] = b[r * pitch..][..SPAN]
                 .try_into()
                 .expect("a block row and one sample");
             std::array::from_fn(|c| (4 - fx) * u16::from(row[c]) + fx * u16::from(row[c + 1]))
         };
-        let mut sad = 0u32;
+        let mut sad = [0u16; BLOCK];
         let mut top = horizontal(0);
         for r in 0..BLOCK {
             let bottom = horizontal(r + 1);
-            let line: &[u8; BLOCK] = cur.data[(y + r) * cur.width + x..][..BLOCK]
-                .try_into()
-                .expect("a block row");
-            let mut row = 0u16;
+            let line: &[u8; BLOCK] = a[r * stride..][..BLOCK].try_into().expect("a block row");
+
             for c in 0..BLOCK {
                 let predicted = ((4 - fy) * top[c] + fy * bottom[c] + 8) >> 4;
-                row += u16::from(line[c]).abs_diff(predicted);
+                sad[c] += u16::from(line[c]).abs_diff(predicted);
             }
-            sad += u32::from(row);
+
             top = bottom;
         }
-        return sad;
+        u32::from(sad.iter().sum::<u16>())
     }
-    let at = |c: i32, r: i32| {
-        u32::from(reference[r.clamp(0, h - 1) as usize * cur.width + c.clamp(0, w - 1) as usize])
-    };
-    let mut sad = 0u32;
-    for r in 0..BLOCK as i32 {
-        let line = &cur.data[(y + r as usize) * cur.width + x..][..BLOCK];
-        for (c, &p) in line.iter().enumerate() {
-            let (sx, sy) = (rx + c as i32, ry + r);
-            let top = (4 - fx) * at(sx, sy) + fx * at(sx + 1, sy);
-            let bottom = (4 - fx) * at(sx, sy + 1) + fx * at(sx + 1, sy + 1);
-            let predicted = ((4 - fy) * top + fy * bottom + 8) >> 4;
-            sad += u32::from(p).abs_diff(predicted);
-        }
-    }
-    sad
 }
 
 /// Cost of predicting the block at (`x`, `y`) from its own picture: the best
@@ -575,8 +682,7 @@ pub(crate) fn analyse(prev: &Lowres, cur: &Lowres, pool: Option<&ThreadPool>) ->
             info,
         };
     }
-    let reference: &[u8] = &prev.data;
-    let global = global_motion(cur, reference, pool);
+    let global = global_motion(cur, &prev.data, pool);
     let mut blocks = vec![0u8; bw * bh];
     let mut shares = vec![0f32; bw * bh];
     let mut info = vec![
@@ -590,9 +696,10 @@ pub(crate) fn analyse(prev: &Lowres, cur: &Lowres, pool: Option<&ThreadPool>) ->
     // Whole-sample vectors as rows publish them, and how many each row has.
     let vectors: Vec<AtomicU32> = (0..bw * bh).map(|_| AtomicU32::new(0)).collect();
     let progress: Vec<AtomicUsize> = (0..bh).map(|_| AtomicUsize::new(0)).collect();
+    let reference = SearchPlane::new(prev);
     let wave = Wave {
         cur,
-        reference,
+        reference: &reference,
         global,
         bw,
         vectors: &vectors,
@@ -631,7 +738,7 @@ pub(crate) fn analyse(prev: &Lowres, cur: &Lowres, pool: Option<&ThreadPool>) ->
 /// What the rows of one [`analyse`] share.
 struct Wave<'a> {
     cur: &'a Lowres,
-    reference: &'a [u8],
+    reference: &'a SearchPlane,
     global: (i32, i32),
     bw: usize,
     vectors: &'a [AtomicU32],
@@ -901,6 +1008,7 @@ mod tests {
             }
             sad
         };
+        let padded = SearchPlane::new(&reference);
         let (bw, bh) = (cur.width / BLOCK, cur.height / BLOCK);
         for (bx, by) in [
             (0, 0),
@@ -910,10 +1018,18 @@ mod tests {
             (bw / 2, bh / 2),
         ] {
             let (x, y) = (bx * BLOCK, by * BLOCK);
-            for qy in (-40..=40).step_by(3) {
-                for qx in (-40..=40).step_by(5) {
+            // At the search limit the two refinement steps can still
+            // move three quarter samples farther in either direction.
+            let edge = 4 * RANGE;
+            let limit = edge + 3;
+            let offsets = (-40..=40)
+                .step_by(3)
+                .chain(-limit..=-edge)
+                .chain(edge..=limit);
+            for qy in offsets.clone() {
+                for qx in offsets.clone() {
                     assert_eq!(
-                        block_sad_quarter(&cur, &reference.data, x, y, qx, qy),
+                        block_sad_quarter(&cur, &padded, x, y, qx, qy),
                         plain(x, y, qx, qy),
                         "block ({bx}, {by}) vector ({qx}, {qy})"
                     );

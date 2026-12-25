@@ -202,16 +202,34 @@ fn band_candidate(plane: SaoPlane<'_>, x0: usize, y0: usize, lambda: f32) -> Can
     let y1 = (y0 + plane.ctb_h).min(plane.height);
     let max_offset = if plane.bit_depth <= 8 { 7 } else { 31 };
     let shift = plane.bit_depth - 5;
-    let mut bo_count = [0u32; 32];
-    let mut bo_sum = [0i64; 32];
+    // Adjacent samples often hit the same band. Four independent histograms
+    // avoid serial updates even on flat blocks. A full 64×64 CTB of 12-bit
+    // errors fits in i32.
+    let mut bins = [[(0u32, 0i32); 32]; 4];
     for y in y0..y1 {
-        for x in x0..x1 {
-            let idx = y * plane.stride + x;
-            let band = (plane.rec[idx] >> shift) as usize;
-            bo_count[band] += 1;
-            bo_sum[band] += i64::from(plane.original[idx]) - i64::from(plane.rec[idx]);
+        let row = y * plane.stride;
+        let rec = &plane.rec[row + x0..row + x1];
+        let original = &plane.original[row + x0..row + x1];
+        for (x, (&r, &o)) in rec.iter().zip(original).enumerate() {
+            let bin = &mut bins[x % 4][(r >> shift) as usize];
+            bin.0 += 1;
+            bin.1 += i32::from(o) - i32::from(r);
         }
     }
+    // The best offset of each band is shared by all windows containing it.
+    let bands: [_; 32] = std::array::from_fn(|i| {
+        let count = bins.iter().map(|lane| lane[i].0).sum();
+        let sum = bins.iter().map(|lane| i64::from(lane[i].1)).sum();
+        select_offset(
+            sum,
+            count,
+            -max_offset,
+            max_offset,
+            max_offset,
+            lambda,
+            true,
+        )
+    });
     let mut best = Candidate {
         param: SaoParam::default(),
         delta: 0,
@@ -223,15 +241,7 @@ fn band_candidate(plane: SaoPlane<'_>, x0: usize, y0: usize, lambda: f32) -> Can
         let mut delta = 0i64;
         let mut bits = 1 + 5; // type bypass + sao_band_position
         for k in 0..4 {
-            let (o, class_delta, class_bits) = select_offset(
-                bo_sum[band + k],
-                bo_count[band + k],
-                -max_offset,
-                max_offset,
-                max_offset,
-                lambda,
-                true,
-            );
+            let (o, class_delta, class_bits) = bands[band + k];
             offsets[k] = o as i8;
             delta += class_delta;
             bits += class_bits;
@@ -282,9 +292,10 @@ fn edge_candidate(
         y1.min(plane.coded_height.saturating_sub(reach_y)),
     );
     // Edge index (0..=4, 2 for "no edge") and source error of one row at a
-    // time, in loops simple enough to vectorize.
-    let mut edge = [2u8; 64];
-    let mut error = [0i32; 64];
+    // time. Keep comparisons and errors in matching 16-bit lanes (errors are
+    // at most ±4095) and widen for accumulation across the row.
+    let mut edge = [2u16; 64];
+    let mut error = [0i16; 64];
     let n = xe.saturating_sub(xs).min(64);
     for y in ys..ye {
         if n == 0 {
@@ -296,19 +307,19 @@ fn edge_candidate(
         let b = &plane.rec[at((xs as i32 - dx) as usize, (y as i32 - dy) as usize)..][..n];
         let original = &plane.original[at(xs, y)..][..n];
         for i in 0..n {
-            let above = u8::from(s[i] > a[i]) + u8::from(s[i] > b[i]);
-            let below = u8::from(s[i] < a[i]) + u8::from(s[i] < b[i]);
+            let above = u16::from(s[i] > a[i]) + u16::from(s[i] > b[i]);
+            let below = u16::from(s[i] < a[i]) + u16::from(s[i] < b[i]);
             edge[i] = 2 + above - below;
-            error[i] = i32::from(original[i]) - i32::from(s[i]);
+            error[i] = original[i] as i16 - s[i] as i16;
         }
-        for (class, index) in [0u8, 1, 3, 4].into_iter().enumerate() {
-            let (mut hits, mut total) = (0u32, 0i32);
+        for (class, index) in [0u16, 1, 3, 4].into_iter().enumerate() {
+            let (mut hits, mut total) = (0u16, 0i32);
             for i in 0..n {
                 let hit = edge[i] == index;
-                hits += u32::from(hit);
-                total += if hit { error[i] } else { 0 };
+                hits += u16::from(hit);
+                total += i32::from(if hit { error[i] } else { 0 });
             }
-            count[class] += hits;
+            count[class] += u32::from(hits);
             sum[class] += i64::from(total);
         }
     }
@@ -655,6 +666,32 @@ mod tests {
         assert_eq!(rounded_offset(17, 4, 0, 7), 4);
         assert_eq!(rounded_offset(-17, 4, 0, 7), 0);
         assert_eq!(rounded_offset(-17, 4, -7, 0), -4);
+    }
+
+    #[test]
+    fn cropped_ctb_preserves_full_range_twelve_bit_errors() {
+        // All 63 visible columns are extrema, including the last one whose
+        // right neighbour is in the coded padding. 32 peaks and 31 valleys.
+        let rec: Vec<u16> = [4095, 0].repeat(64 * 64);
+        let original: Vec<u16> = rec.iter().map(|&s| 4095 - s).collect();
+        let plane = SaoPlane {
+            original: &original,
+            rec: &rec,
+            stride: 128,
+            width: 127,
+            height: 64,
+            coded_height: 64,
+            ctb_w: 64,
+            ctb_h: 64,
+            bit_depth: 12,
+        };
+        let edge = edge_candidate(plane, 64, 0, 0, 1.0);
+        assert_eq!(edge.param.offsets, [31, 0, 0, -31]);
+        assert_eq!(edge.delta, distortion_delta(63 * 64, 63 * 64 * 4095, 31));
+        let band = band_candidate(plane, 64, 0, 1.0);
+        assert_eq!(band.param.band_pos, 28);
+        assert_eq!(band.param.offsets, [0, 0, 0, -31]);
+        assert_eq!(band.delta, distortion_delta(32 * 64, 32 * 64 * 4095, 31));
     }
 
     #[test]

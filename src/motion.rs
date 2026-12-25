@@ -560,7 +560,9 @@ fn interpolate<const N: usize>(
         (&plane.data[start..], plane.width)
     } else {
         let window_len = ww * wh;
-        scratch.window.resize(window_len + SIMD_PAD, 0);
+        if scratch.window.len() < window_len + SIMD_PAD {
+            scratch.window.resize(window_len + SIMD_PAD, 0);
+        }
         let start = left.clamp(0, pw) as usize;
         let end = (left + ww as isize).clamp(0, pw) as usize;
         let prefix = (-left).clamp(0, ww as isize) as usize;
@@ -689,8 +691,19 @@ fn filter_scalar<const N: usize>(
     let acc = &mut acc[..w];
     match (horizontal, vertical) {
         (None, None) if rounding == Rounding::PLAIN => {
-            for (r, dst) in out[..w * h].chunks_exact_mut(w).enumerate() {
-                dst.copy_from_slice(&window[r * stride..r * stride + w]);
+            // A known row width lets the compiler inline short copies.
+            #[inline(always)]
+            fn copy(window: &[u16], stride: usize, out: &mut [u16], width: usize, h: usize) {
+                for (r, dst) in out[..width * h].chunks_exact_mut(width).enumerate() {
+                    dst.copy_from_slice(&window[r * stride..r * stride + width]);
+                }
+            }
+            match w {
+                4 => copy(window, stride, out, 4, h),
+                8 => copy(window, stride, out, 8, h),
+                16 => copy(window, stride, out, 16, h),
+                32 => copy(window, stride, out, 32, h),
+                _ => copy(window, stride, out, w, h),
             }
         }
         (None, None) => {
@@ -717,8 +730,10 @@ fn filter_scalar<const N: usize>(
             }
         }
         (Some(fh), Some(fv)) => {
-            rows.resize(w * wh, 0);
-            for (r, dst) in rows.chunks_exact_mut(w).enumerate() {
+            if rows.len() < w * wh {
+                rows.resize(w * wh, 0);
+            }
+            for (r, dst) in rows[..w * wh].chunks_exact_mut(w).enumerate() {
                 fir(acc, fh, |i| &window[r * stride + i..r * stride + i + w]);
                 for (v, &a) in dst.iter_mut().zip(acc.iter()) {
                     *v = a >> shift1;
@@ -946,8 +961,8 @@ pub(crate) fn rect_sad(a: &[u16], b: &[u16], w: usize, h: usize) -> u32 {
 /// sample is (`x`, `y`); samples outside the plane repeat its border.
 fn sad_at(plane: RefPlane<'_>, src: &[u16], x: isize, y: isize, w: usize, h: usize) -> u32 {
     let (pw, ph) = (plane.width as isize, plane.height as isize);
-    if x >= 0 && x + w as isize <= pw {
-        if y >= 0 && y + h as isize <= ph {
+    if (0..=pw - w as isize).contains(&x) {
+        if (0..=ph - h as isize).contains(&y) {
             let start = y as usize * plane.width + x as usize;
             return sad(src, w, &plane.data[start..], plane.width, w, h);
         }
@@ -1004,10 +1019,7 @@ fn sad_at(plane: RefPlane<'_>, src: &[u16], x: isize, y: isize, w: usize, h: usi
 /// Approximate bits of one `mvd_coding()` component.
 #[inline]
 fn mvd_component_bits(d: i32) -> u32 {
-    match d.unsigned_abs() {
-        0 => 1,
-        a => 2 * (32 - a.leading_zeros()) + 1,
-    }
+    2 * (32 - d.unsigned_abs().leading_zeros()) + 1
 }
 
 /// Approximate bits to code `mv` against the cheaper of the two predictors.
@@ -1044,6 +1056,17 @@ fn best_mvd(mv: Mv, mvp: &[Mv; 2]) -> (u8, (i32, i32), u32) {
 
 /// Whole samples the search may move away from its best starting point.
 const SEARCH_RANGE: i32 = 48;
+
+/// Inclusive legal range of one motion component in quarter samples.
+/// The integer reference position is rounded down, so all four phases
+/// of the final legal whole sample are allowed up to the field limit.
+#[inline]
+fn search_bounds(pos: usize, size: usize, extent: usize) -> (i32, i32) {
+    let limit = i32::from(MV_LIMIT);
+    let first = -4 * (pos + size) as i32;
+    let last = 4 * (extent as i32 - pos as i32) + 3;
+    (first.max(-limit), last.min(limit))
+}
 
 /// Motion search for the `n`×`n` luma block `src` (stride `n`) at (`x`, `y`):
 /// the best of the `starts` (quarter-sample vectors, rounded to whole
@@ -1089,8 +1112,9 @@ pub(crate) fn search_rect(
     scratch: &mut InterpScratch,
 ) -> (Mv, f32) {
     let src = &src[..w * h];
+    let unit = weight == Weight::UNIT;
     let cost = |mv: Mv, pred: &mut [u16], scratch: &mut InterpScratch| -> f32 {
-        let distortion = if (mv.0 | mv.1) & 3 == 0 && weight == Weight::UNIT {
+        let distortion = if (mv.0 | mv.1) & 3 == 0 && unit {
             // Whole-sample position: compare against the plane directly.
             let (rx, ry) = (
                 x as isize + isize::from(mv.0 >> 2),
@@ -1116,15 +1140,9 @@ pub(crate) fn search_rect(
     };
     // Keep the block within a block's width of the picture and the vector
     // inside what the motion field can hold.
-    let legal = |mv: (i32, i32)| -> bool {
-        let (px, py) = (x as i32 + (mv.0 >> 2), y as i32 + (mv.1 >> 2));
-        mv.0.abs() <= i32::from(MV_LIMIT)
-            && mv.1.abs() <= i32::from(MV_LIMIT)
-            && px >= -(w as i32)
-            && py >= -(h as i32)
-            && px <= plane.width as i32
-            && py <= plane.height as i32
-    };
+    let (lo_x, hi_x) = search_bounds(x, w, plane.width);
+    let (lo_y, hi_y) = search_bounds(y, h, plane.height);
+    let legal = |mv: (i32, i32)| (lo_x..=hi_x).contains(&mv.0) && (lo_y..=hi_y).contains(&mv.1);
     let whole = |mv: Mv| (i32::from(mv.0) & !3, i32::from(mv.1) & !3);
     let mut best = ((0i32, 0i32), cost((0, 0), pred, scratch));
     for (i, &start) in starts.iter().enumerate() {
@@ -1138,45 +1156,39 @@ pub(crate) fn search_rect(
         }
     }
     let origin = best.0;
-    let in_range = |mv: (i32, i32)| {
-        legal(mv)
-            && (mv.0 - origin.0).abs() <= 4 * SEARCH_RANGE
-            && (mv.1 - origin.1).abs() <= 4 * SEARCH_RANGE
-    };
+    let xs = lo_x.max(origin.0 - 4 * SEARCH_RANGE)..=hi_x.min(origin.0 + 4 * SEARCH_RANGE);
+    let ys = lo_y.max(origin.1 - 4 * SEARCH_RANGE)..=hi_y.min(origin.1 + 4 * SEARCH_RANGE);
+    let in_range = |mv: (i32, i32)| xs.contains(&mv.0) && ys.contains(&mv.1);
     // Whole samples: a diamond of shrinking radius, re-centred on every
     // improvement.
     let mut axis_costs = None;
     for (step, diagonals) in [(32, false), (16, false), (8, false), (4, true)] {
         for _ in 0..16 {
             let centre = best.0;
-            let mut local_axis_costs = [f32::INFINITY; 4];
-            for (i, (dx, dy)) in [
-                (1, 0),
-                (-1, 0),
-                (0, 1),
-                (0, -1),
-                (1, 1),
-                (1, -1),
-                (-1, 1),
-                (-1, -1),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if dx != 0 && dy != 0 && !diagonals {
-                    continue;
-                }
-                let mv = (centre.0 + dx * step, centre.1 + dy * step);
+            let mut evaluate = |dx: i32, dy: i32| {
+                let mv = (centre.0 + dx, centre.1 + dy);
                 if !in_range(mv) {
-                    continue;
+                    return f32::INFINITY;
                 }
                 let c = cost((mv.0 as i16, mv.1 as i16), pred, scratch);
-                if i < 4 {
-                    local_axis_costs[i] = c;
-                }
                 if c < best.1 {
                     best = (mv, c);
                 }
+                c
+            };
+            // Keep the original visit order for strict-cost ties. Only the
+            // four axial costs are needed by the sub-sample fit.
+            let local_axis_costs = [
+                evaluate(step, 0),
+                evaluate(-step, 0),
+                evaluate(0, step),
+                evaluate(0, -step),
+            ];
+            if diagonals {
+                evaluate(step, step);
+                evaluate(step, -step);
+                evaluate(-step, step);
+                evaluate(-step, -step);
             }
             if best.0 == centre {
                 if step == 4 {
@@ -2135,6 +2147,21 @@ mod tests {
             &mut InterpScratch::default(),
         );
         assert_eq!(out, [255; 16]);
+    }
+
+    #[test]
+    fn quarter_sample_bounds_match_whole_sample_clipping() {
+        for (pos, size, extent) in [(0, 8, 32), (24, 8, 32), (39, 16, 43), (4000, 32, 8192)] {
+            let (lo, hi) = search_bounds(pos, size, extent);
+            for d in i16::MIN..=i16::MAX {
+                let d = i32::from(d);
+                let sample = pos as i32 + (d >> 2);
+                let legal = d.abs() <= i32::from(MV_LIMIT)
+                    && sample >= -(size as i32)
+                    && sample <= extent as i32;
+                assert_eq!((lo..=hi).contains(&d), legal);
+            }
+        }
     }
 
     #[test]

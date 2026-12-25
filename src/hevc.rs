@@ -3102,9 +3102,14 @@ fn inter_tb_coeffs(
             tb.col - pred_col / strides.sub_w,
         ),
     };
-    for r in 0..n {
-        let at = (off_row + r) * pred_stride + off_col;
-        s.pred[r * n..(r + 1) * n].copy_from_slice(&pred[at..at + n]);
+    let start = off_row * pred_stride + off_col;
+    if pred_stride == n {
+        s.pred[..len].copy_from_slice(&pred[start..start + len]);
+    } else {
+        for (r, dst) in s.pred[..len].chunks_exact_mut(n).enumerate() {
+            let at = start + r * pred_stride;
+            dst.copy_from_slice(&pred[at..at + n]);
+        }
     }
     if s.orig[..len] == s.pred[..len] {
         return false;
@@ -3212,8 +3217,9 @@ fn inter_quantize(
             continue;
         }
         let zz = &mut s.inter_zz[tb.samples()];
-        for (dst, &(sr, sc)) in zz.iter_mut().zip(scan) {
-            *dst = s.levels[sr * n + sc];
+        let offsets = dct::coeff_scan_offsets(n.trailing_zeros(), 0);
+        for (dst, &pos) in zz.iter_mut().zip(offsets) {
+            *dst = s.levels[usize::from(pos)];
         }
         crate::hevc_transform::run_dequantize(
             s.dequantize,
@@ -3788,7 +3794,12 @@ fn decide_inter(
     scratch: &mut CompressionContext,
 ) -> InterTrial {
     let mut best = decide_inter_whole(ctx, yuv, src, rec, geo, par, strides, inter, aq, scratch);
-    if best.residual_free || best.choice.kind == InterKind::Skip {
+    if best.residual_free {
+        return best;
+    }
+    if best.choice.kind == InterKind::Skip {
+        scratch.swap_inter_prediction();
+        best.prepared = true;
         return best;
     }
     let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
@@ -3799,24 +3810,16 @@ fn decide_inter(
             ctx, yuv, src, rec, geo, par, strides, inter, aq, scratch, best,
         );
     }
-    // And its residual may be better off as four transform units than one.
+    // Also compare four transform units against one.
     let formats = par.chroma.is_monochrome() || (strides.sub_w == 2 && strides.sub_h == 2);
     if inter.shortcuts.transform_split && formats {
+        // Each winning motion left its prediction in saved_pred. Splitting
+        // changes the transform blocks only, so reuse those samples.
+        scratch.swap_inter_prediction();
         let mut choice = best.choice;
         choice.tu_split = true;
         let (tbs, count) = inter_tbs(geo, par, strides, true);
         let tbs = &tbs[..count];
-        predict_inter_units(
-            inter.pics,
-            row,
-            col,
-            size,
-            choice.part,
-            [choice.pu, choice.second.pu],
-            strides,
-            par.bit_depth.bits(),
-            scratch,
-        );
         if best.prepared {
             scratch.swap_inter_residuals();
         }
@@ -3876,31 +3879,10 @@ fn decide_inter_two(
     scratch: &mut CompressionContext,
     mut best: InterTrial,
 ) -> InterTrial {
-    let (row, col, size) = (geo.lu_row, geo.lu_col, par.lu);
+    let size = par.lu;
     let search_lambda = par.lambda.sqrt();
-    // What the single unit costs by the search's own measure, which is what
-    // two units are first held against.
-    scratch.inter_src.resize(size * size, 0);
-    extract_block_dyn_into(
-        src.y,
-        src.src_yw,
-        geo.src_yh,
-        row,
-        col,
-        size,
-        &mut scratch.inter_src,
-    );
-    predict_inter_planes(
-        inter.pics,
-        row,
-        col,
-        size,
-        best.choice.pu,
-        strides,
-        par.bit_depth.bits(),
-        scratch,
-        false,
-    );
+    // The whole trial already packed the source for search and saved the
+    // winning prediction. Compare both partitions against its search cost.
     let whole_bits = if best.choice.kind == InterKind::Amvp {
         2.0 + best
             .choice
@@ -3913,7 +3895,7 @@ fn decide_inter_two(
     } else {
         1.0 + f32::from(best.choice.idx)
     };
-    let whole_cost = crate::motion::block_sad(&scratch.inter_src, &scratch.inter_pred_y, size)
+    let whole_cost = crate::motion::block_sad(&scratch.inter_src, &scratch.saved_pred[0], size)
         as f32
         + search_lambda * whole_bits;
     for part in [PartMode::Horizontal, PartMode::Vertical] {
@@ -3934,6 +3916,7 @@ fn decide_inter_two(
             best.prepared,
         ) {
             if trial.cost < best.cost {
+                scratch.swap_inter_prediction();
                 best = trial;
             } else if best.prepared {
                 scratch.swap_inter_residuals();
@@ -4165,7 +4148,9 @@ fn decide_inter_units(
 /// 0.9 saves only another 1–3%.
 const TWO_UNITS_FROM: f32 = 1.0;
 
-/// [`decide_inter`] with the CU as a single prediction unit.
+/// [`decide_inter`] with the CU as a single prediction unit. Leave the
+/// winning prediction in `saved_pred`, except for an immediate residual-free
+/// skip, which is ready for commit in `inter_pred_*`.
 #[allow(clippy::too_many_arguments)]
 fn decide_inter_whole(
     ctx: &ContextSet,
@@ -4193,7 +4178,6 @@ fn decide_inter_whole(
 
     // Skip on each distinct merge candidate.
     let mut skip = (f32::INFINITY, 0u8);
-    let mut predicted_idx = 0;
     for idx in 0..merge.len() {
         if merge[..idx].contains(&merge[idx]) {
             continue;
@@ -4201,12 +4185,12 @@ fn decide_inter_whole(
         predict_inter(
             pics, row, col, size, merge[idx], strides, bit_depth, scratch,
         );
-        predicted_idx = idx as u8;
         store_inter_prediction(rec, geo, size, strides, scratch);
         let choice = InterChoice::merged(InterKind::Skip, merge[idx], idx as u8);
         let cost =
             sse(rec) + par.lambda * inter_bits(ctx, aq, &choice, b_slice, tbs, scratch, false);
         if cost < skip.0 {
+            scratch.swap_inter_prediction();
             skip = (cost, idx as u8);
         }
     }
@@ -4218,10 +4202,8 @@ fn decide_inter_whole(
         prepared: false,
     };
 
-    // The same candidate with a residual. Its prediction may still be in scratch.
-    if predicted_idx != skip.1 {
-        predict_inter(pics, row, col, size, merge_pu, strides, bit_depth, scratch);
-    }
+    // Price the residual on the same samples that won the skip trial.
+    scratch.swap_inter_prediction();
     if inter_quantize(
         src, geo, par, strides, ctx, scratch, row, col, size, false, tbs,
     ) {
@@ -4260,6 +4242,9 @@ fn decide_inter_whole(
         let sad = crate::motion::block_sad(&scratch.inter_src, &scratch.inter_pred_y, size);
         inter.shortcuts.search_share * sad as f32
     });
+    // Search overwrites the working prediction. Keep the incumbent's
+    // samples for skip, two-unit comparison and transform splitting.
+    scratch.swap_inter_prediction();
     // Even a perfect prediction costs at least one MVD bit per coordinate.
     if search_limit.is_some_and(|limit| 2.0 * search_lambda >= limit) {
         return best;
@@ -4362,6 +4347,7 @@ fn decide_inter_whole(
     }
     let cost = sse(rec) + par.lambda * inter_bits(ctx, aq, &choice, b_slice, tbs, scratch, any);
     if cost < best.cost {
+        scratch.swap_inter_prediction();
         best.choice = choice;
         best.cost = cost;
         best.prepared = any;
@@ -7180,6 +7166,8 @@ pub(crate) struct CompressionContext {
     inter_residual_backup: InterResidualBackup,
     /// [`predict_inter`]'s prediction of the current block.
     inter_pred_y: Vec<u16>,
+    /// Incumbent prediction across merge, motion and transform-split trials.
+    saved_pred: [Vec<u16>; 3],
     /// A CU's prediction while it is assembled from two prediction units,
     /// and the source of one unit.
     unit_pred_y: Vec<u16>,
@@ -7346,6 +7334,7 @@ impl CompressionContext {
             inter_nz: [false; INTER_TBS],
             inter_residual_backup: InterResidualBackup::default(),
             inter_pred_y: Vec::new(),
+            saved_pred: Default::default(),
             unit_pred_y: Vec::new(),
             unit_pred_cb: Vec::new(),
             unit_pred_cr: Vec::new(),
@@ -7360,6 +7349,13 @@ impl CompressionContext {
             pred_weights: None,
             cu_search: Cu32Search::default(),
         }
+    }
+
+    fn swap_inter_prediction(&mut self) {
+        let [y, cb, cr] = &mut self.saved_pred;
+        std::mem::swap(y, &mut self.inter_pred_y);
+        std::mem::swap(cb, &mut self.inter_pred_cb);
+        std::mem::swap(cr, &mut self.inter_pred_cr);
     }
 
     // These buffers are enough to commit a prepared non-skip trial even
