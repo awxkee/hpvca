@@ -883,7 +883,7 @@ fn rdoq_with_sign_hiding_into(
             tb.n,
             tb.qp,
             tb.bit_depth,
-            Some(tb.scan),
+            Some(tb.scan_idx),
             tb.scaling,
             levels,
         );
@@ -1255,7 +1255,7 @@ fn rdoq_with_sign_hiding_into(
     if !rd_sign_hiding || !rd_sign_hiding_repair(tb, levels, ctx, &p, best_last_p1 - 1) {
         // Later groups are empty. The HDQ repair checks the span in each
         // group, so it also handles a single remaining unit level directly.
-        let active = &scan[..best_last_p1.next_multiple_of(GROUP_SIZE)];
+        let active = &positions[..best_last_p1.next_multiple_of(GROUP_SIZE)];
         sign_bit_hiding_hdq(levels, coeff, n, active, qp, bit_depth, scaling, false);
     }
     true
@@ -1325,7 +1325,7 @@ pub(crate) fn rdoq_chroma_at_depth_with_sign_hiding_into(
 
 /// Forward quantization followed by HEVC sign-data hiding.
 ///
-/// `scan` is the TU's coefficient scan in sub-block-major order. The level
+/// `scan_idx` selects the TU's sub-block-major coefficient scan. The level
 /// adjustment is the distortion-only `signBitHidingHDQ` method used by HM: for
 /// each eligible 4×4 coefficient group, change the cheapest magnitude by one so
 /// the parity of the absolute-level sum carries the first significant sign.
@@ -1335,15 +1335,14 @@ pub(crate) fn quantize_with_sign_hiding_into(
     n: usize,
     qp: u8,
     bit_depth: u8,
-    scan: &[(usize, usize)],
+    scan_idx: u8,
     scaling: Option<&ScalingTable>,
     out: &mut [i16],
 ) {
-    debug_assert_eq!(scan.len(), n * n);
     let out = out
         .try_into()
         .expect("quantization output buffer has MAX_TB elements");
-    quantize_impl_into(coeff, n, qp, bit_depth, Some(scan), scaling, out);
+    quantize_impl_into(coeff, n, qp, bit_depth, Some(scan_idx), scaling, out);
 }
 
 fn quantize_impl_into(
@@ -1351,7 +1350,7 @@ fn quantize_impl_into(
     n: usize,
     qp: u8,
     bit_depth: u8,
-    sign_hiding_scan: Option<&[(usize, usize)]>,
+    sign_hiding_scan: Option<u8>,
     scaling: Option<&ScalingTable>,
     out: &mut [i16; MAX_TB],
 ) {
@@ -1387,8 +1386,9 @@ fn quantize_impl_into(
 
     // HM avoids testing the degenerate one-coefficient, unit-level TU.
     if abs_sum >= 2
-        && let Some(scan) = sign_hiding_scan
+        && let Some(scan_idx) = sign_hiding_scan
     {
+        let scan = crate::dct::coeff_scan_offsets(n.trailing_zeros(), scan_idx);
         sign_bit_hiding_hdq(out, coeff, n, scan, qp, bit_depth, scaling, true);
     }
 }
@@ -1398,7 +1398,7 @@ fn sign_bit_hiding_hdq(
     levels: &mut [i16; MAX_TB],
     coeff: &[i32],
     n: usize,
-    scan: &[(usize, usize)],
+    scan: &[u16],
     qp: u8,
     bit_depth: u8,
     scaling: Option<&ScalingTable>,
@@ -1419,25 +1419,14 @@ fn sign_bit_hiding_hdq(
 
     let mut found_last_group = false;
     for group in scan.as_chunks::<GROUP_SIZE>().0.iter().rev() {
-        let row_major = |scan_pos: usize| {
-            let (row, col) = group[scan_pos];
-            row * n + col
-        };
-
-        // Every HEVC coefficient group is a 4×4 spatial sub-block, so an empty
-        // group — most of a large TB — is rejected with four row reads rather
-        // than a 16-entry scan-order gather.
-        let (r0, c0) = group[0];
-        let (block_row, block_col) = (r0 & !3, c0 & !3);
-        debug_assert!(
-            group
-                .iter()
-                .all(|&(r, c)| r & !3 == block_row && c & !3 == block_col)
-        );
+        // The first offset is the top left of the 4×4 group for every
+        // scan direction. Four row loads provide both occupancy and parity.
+        let row_major = |i: usize| usize::from(group[i]);
+        let start = row_major(0);
         let mut occupied = [0i16; 4];
         let mut parity = [0i16; 4];
         for k in 0..4 {
-            let start = (block_row + k) * n + block_col;
+            let start = start + k * n;
             let row = &levels[start..start + 4];
             for j in 0..4 {
                 occupied[j] |= row[j];
@@ -1450,17 +1439,8 @@ fn sign_bit_hiding_hdq(
         let Some(first_nz) = (0..GROUP_SIZE).find(|&i| levels[row_major(i)] != 0) else {
             continue;
         };
-        let last_nz = (0..GROUP_SIZE)
-            .rev()
-            .find(|&i| levels[row_major(i)] != 0)
-            .expect("non-empty coefficient group has a last coefficient");
-
         let is_last_group = !found_last_group;
         found_last_group = true;
-
-        if last_nz - first_nz < SBH_THRESHOLD {
-            continue;
-        }
 
         // The low bit of the XOR is the parity of the absolute-level sum.
         let sum = i32::from(parity[0] ^ parity[1] ^ parity[2] ^ parity[3]);
@@ -1470,6 +1450,14 @@ fn sign_bit_hiding_hdq(
             continue;
         }
 
+        // Only a parity mismatch needs the span and a repair search.
+        let last_nz = (0..GROUP_SIZE)
+            .rev()
+            .find(|&i| levels[row_major(i)] != 0)
+            .expect("non-empty coefficient group has a last coefficient");
+        if last_nz - first_nz < SBH_THRESHOLD {
+            continue;
+        }
         let search_top = if is_last_group {
             last_nz
         } else {
@@ -1482,13 +1470,15 @@ fn sign_bit_hiding_hdq(
         for i in (0..=search_top).rev() {
             let pos = row_major(i);
             let level = levels[pos];
-            let scaled = (coeff[pos] as i64).abs() * cs.qs(pos);
-            let magnitude = if use_rounded_magnitude {
-                (scaled + quant_offset) >> q_bits
+            let scaled = i64::from(coeff[pos].unsigned_abs()) * cs.qs(pos);
+            let error = if use_rounded_magnitude {
+                // Subtracting the rounded multiple of 2^q leaves the low
+                // bits of the biased product minus the bias, even at clipping.
+                ((scaled + quant_offset) & ((1 << q_bits) - 1)) - quant_offset
             } else {
-                level.unsigned_abs() as i64
+                scaled - (i64::from(level.unsigned_abs()) << q_bits)
             };
-            let delta = (scaled - (magnitude << q_bits)) >> q_bits_8;
+            let delta = error >> q_bits_8;
 
             // The preferred adjustment costs -|delta|. A zero level
             // always has nonnegative delta, including in the dead zone.
@@ -1957,7 +1947,9 @@ mod tests {
 
     /// Forward quantization: coeff → level. Returns a fixed 1024-entry buffer.
     fn quantize(coeff: &[i32], n: usize, qp: u8, bit_depth: u8) -> [i16; MAX_TB] {
-        quantize_impl(coeff, n, qp, bit_depth, None)
+        let mut out = [0i16; MAX_TB];
+        quantize_impl_into(coeff, n, qp, bit_depth, None, None, &mut out);
+        out
     }
 
     /// Compatibility wrapper for tests and non-hot callers.
@@ -2076,27 +2068,15 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    fn quantize_impl(
-        coeff: &[i32],
-        n: usize,
-        qp: u8,
-        bit_depth: u8,
-        sign_hiding_scan: Option<&[(usize, usize)]>,
-    ) -> [i16; MAX_TB] {
-        let mut out = [0i16; MAX_TB];
-        quantize_impl_into(coeff, n, qp, bit_depth, sign_hiding_scan, None, &mut out);
-        out
-    }
-
     pub(crate) fn quantize_with_sign_hiding(
         coeff: &[i32],
         n: usize,
         qp: u8,
         bit_depth: u8,
-        scan: &[(usize, usize)],
+        scan_idx: u8,
     ) -> [i16; MAX_TB] {
         let mut out = [0i16; MAX_TB];
-        quantize_with_sign_hiding_into(coeff, n, qp, bit_depth, scan, None, &mut out);
+        quantize_with_sign_hiding_into(coeff, n, qp, bit_depth, scan_idx, None, &mut out);
         out
     }
 
@@ -2137,17 +2117,27 @@ mod tests {
 
     #[test]
     fn post_rdoq_sign_hiding_matches_direct_quantizer() {
-        let scan = crate::dct::coeff_scan(3, 0);
-        let mut coeff = [0i32; MAX_TB];
-        for (i, &(row, col)) in scan.iter().enumerate().take(32) {
-            let magnitude = 80 + (i as i32 * 37) % 900;
-            coeff[row * 8 + col] = if i % 3 == 0 { -magnitude } else { magnitude };
+        // For unclipped levels, the low bits of the biased product must
+        // give the same repair as subtracting the stored magnitude.
+        for log2 in 2..=5 {
+            let n = 1 << log2;
+            for idx in 0..=if log2 == 5 { 0 } else { 2 } {
+                let mut coeff = [0i32; MAX_TB];
+                for (i, &(r, c)) in crate::dct::coeff_scan(log2, idx).iter().enumerate() {
+                    if i / 16 % 3 != 2 {
+                        let magnitude = 80 + (i as i32 * 37) % 900;
+                        coeff[r * n + c] = if i % 3 == 0 { -magnitude } else { magnitude };
+                    }
+                }
+                let scan = crate::dct::coeff_scan_offsets(log2, idx);
+                for (qp, depth) in [(4, 8), (22, 8), (31, 10), (42, 12)] {
+                    let direct = quantize_with_sign_hiding(&coeff, n, qp, depth, idx);
+                    let mut split = quantize(&coeff, n, qp, depth);
+                    sign_bit_hiding_hdq(&mut split, &coeff, n, scan, qp, depth, None, false);
+                    assert_eq!(split, direct);
+                }
+            }
         }
-
-        let direct = quantize_with_sign_hiding(&coeff, 8, 22, 8, scan);
-        let mut split = quantize_impl(&coeff, 8, 22, 8, None);
-        sign_bit_hiding_hdq(&mut split, &coeff, 8, scan, 22, 8, None, false);
-        assert_eq!(split, direct);
     }
 
     #[test]
@@ -2462,7 +2452,16 @@ mod tests {
             coeff[pos(8)] = 21;
             let mut expected = levels;
             expected[pos(7)] = 2;
-            sign_bit_hiding_hdq(&mut levels, &coeff, 4, scan, 4, 8, None, false);
+            sign_bit_hiding_hdq(
+                &mut levels,
+                &coeff,
+                4,
+                crate::dct::coeff_scan_offsets(2, scan_idx),
+                4,
+                8,
+                None,
+                false,
+            );
             assert_eq!(levels, expected);
         }
     }
@@ -2482,7 +2481,16 @@ mod tests {
         coeff[p0] = -100;
         coeff[p4] = 300;
 
-        sign_bit_hiding_hdq(&mut levels, &coeff, 4, scan, 22, 8, None, false);
+        sign_bit_hiding_hdq(
+            &mut levels,
+            &coeff,
+            4,
+            crate::dct::coeff_scan_offsets(2, 0),
+            22,
+            8,
+            None,
+            false,
+        );
 
         assert_ne!(levels[p0], 0);
         let parity: u32 = scan[..16]
@@ -2511,7 +2519,16 @@ mod tests {
             coeff[p4] = 300;
         }
 
-        sign_bit_hiding_hdq(&mut levels, &coeff, 8, scan, 22, 8, None, false);
+        sign_bit_hiding_hdq(
+            &mut levels,
+            &coeff,
+            8,
+            crate::dct::coeff_scan_offsets(3, 0),
+            22,
+            8,
+            None,
+            false,
+        );
 
         for group in 0..4 {
             let start = group * 16;
@@ -2593,7 +2610,7 @@ pub(crate) fn quantized_tb_stats(
     n: usize,
     qp: u8,
     bit_depth: u8,
-    scan: &[(usize, usize)],
+    scan_idx: u8,
     scaling: Option<&ScalingTable>,
 ) -> QuantizedTbStats {
     static LOG2_1P: [f32; 16] = [
@@ -2622,8 +2639,9 @@ pub(crate) fn quantized_tb_stats(
     let inv_scale = 1.0f32 / cs.q_scale as f32;
     let mut stats = QuantizedTbStats::default();
     let mut coeff_sse = 0.0f32;
-    for (index, &(row, col)) in scan[..n * n].iter().enumerate() {
-        let pos = row * n + col;
+    let positions = crate::dct::coeff_scan_offsets(n.trailing_zeros(), scan_idx);
+    for (index, &pos) in positions.iter().enumerate() {
+        let pos = usize::from(pos);
         let qs = cs.qs(pos);
         let scaled = (coeff[pos] as i64).abs() * qs;
         let level = (scaled + offset) >> q_bits;
