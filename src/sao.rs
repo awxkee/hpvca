@@ -580,77 +580,113 @@ pub(crate) fn apply_plane(
     ctb_w: usize,
     ctb_h: usize,
     bit_depth: u8,
-    param_at: impl Fn(usize) -> SaoParam,
+    param_at: impl Fn(usize) -> SaoParam + Sync,
     source_scratch: &mut Vec<u16>,
+    pool: &crate::pool::ThreadPool,
 ) {
     source_scratch.clear();
     source_scratch.extend_from_slice(&plane[..stride * height]);
     let source: &[u16] = source_scratch;
-    let width = stride;
-    let cols = width.div_ceil(ctb_w);
-    let rows = height.div_ceil(ctb_h);
-    let max_value = ((1u32 << bit_depth) - 1) as i32;
-    for index in 0..cols * rows {
-        let param = param_at(index);
-        if param.type_idx == 0 {
-            continue;
-        }
-        let rx = index % cols;
-        let ry = index / cols;
-        let x0 = rx * ctb_w;
-        let y0 = ry * ctb_h;
-        let x1 = (x0 + ctb_w).min(width);
-        let y1 = (y0 + ctb_h).min(height);
-        if param.type_idx == 1 {
-            let shift = bit_depth - 5;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let idx = y * stride + x;
-                    let band = (source[idx] >> shift) as u8;
-                    let rel = band.wrapping_sub(param.band_pos);
-                    if rel < 4 {
-                        plane[idx] = (i32::from(source[idx])
-                            + i32::from(param.offsets[rel as usize]))
-                        .clamp(0, max_value) as u16;
+    let cols = stride.div_ceil(ctb_w);
+    let param_at = &param_at;
+    // A CTB writes only its own samples and reads the unfiltered copy, so the
+    // CTB rows filter in parallel to the same result.
+    pool.scoped(|scope| {
+        for (ry, band) in plane[..stride * height]
+            .chunks_mut(stride * ctb_h)
+            .enumerate()
+        {
+            scope.spawn(move || {
+                for rx in 0..cols {
+                    let param = param_at(ry * cols + rx);
+                    if param.type_idx != 0 {
+                        apply_ctb(
+                            band,
+                            source,
+                            stride,
+                            height,
+                            rx * ctb_w,
+                            ry * ctb_h,
+                            ctb_w,
+                            ctb_h,
+                            bit_depth,
+                            param,
+                        );
                     }
                 }
+            });
+        }
+    });
+}
+
+/// Filter the CTB at `(x0, y0)` from the unfiltered `source` plane into
+/// `band`, the plane's rows from `y0` on.
+#[allow(clippy::too_many_arguments)]
+fn apply_ctb(
+    band: &mut [u16],
+    source: &[u16],
+    stride: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    ctb_w: usize,
+    ctb_h: usize,
+    bit_depth: u8,
+    param: SaoParam,
+) {
+    let width = stride;
+    let max_value = ((1u32 << bit_depth) - 1) as i32;
+    let x1 = (x0 + ctb_w).min(width);
+    let y1 = (y0 + ctb_h).min(height);
+    if param.type_idx == 1 {
+        let shift = bit_depth - 5;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = y * stride + x;
+                let band_idx = (source[idx] >> shift) as u8;
+                let rel = band_idx.wrapping_sub(param.band_pos);
+                if rel < 4 {
+                    band[idx - y0 * stride] = (i32::from(source[idx])
+                        + i32::from(param.offsets[rel as usize]))
+                    .clamp(0, max_value) as u16;
+                }
             }
-        } else {
-            let (dx, dy) = eo_direction(param.eo_class);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let xa = x as i32 + dx;
-                    let ya = y as i32 + dy;
-                    let xb = x as i32 - dx;
-                    let yb = y as i32 - dy;
-                    if xa < 0
-                        || ya < 0
-                        || xb < 0
-                        || yb < 0
-                        || xa as usize >= width
-                        || xb as usize >= width
-                        || ya as usize >= height
-                        || yb as usize >= height
-                    {
-                        continue;
-                    }
-                    let idx = y * stride + x;
-                    let s = source[idx];
-                    let sign = |p: u16, q: u16| (p > q) as i32 - (p < q) as i32;
-                    let edge = sign(s, source[ya as usize * stride + xa as usize])
-                        + sign(s, source[yb as usize * stride + xb as usize])
-                        + 2;
-                    let class = match edge {
-                        0 => Some(0),
-                        1 => Some(1),
-                        3 => Some(2),
-                        4 => Some(3),
-                        _ => None,
-                    };
-                    if let Some(class) = class {
-                        plane[idx] = (i32::from(s) + i32::from(param.offsets[class]))
-                            .clamp(0, max_value) as u16;
-                    }
+        }
+    } else {
+        let (dx, dy) = eo_direction(param.eo_class);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let xa = x as i32 + dx;
+                let ya = y as i32 + dy;
+                let xb = x as i32 - dx;
+                let yb = y as i32 - dy;
+                if xa < 0
+                    || ya < 0
+                    || xb < 0
+                    || yb < 0
+                    || xa as usize >= width
+                    || xb as usize >= width
+                    || ya as usize >= height
+                    || yb as usize >= height
+                {
+                    continue;
+                }
+                let idx = y * stride + x;
+                let s = source[idx];
+                let sign = |p: u16, q: u16| (p > q) as i32 - (p < q) as i32;
+                let edge = sign(s, source[ya as usize * stride + xa as usize])
+                    + sign(s, source[yb as usize * stride + xb as usize])
+                    + 2;
+                let class = match edge {
+                    0 => Some(0),
+                    1 => Some(1),
+                    3 => Some(2),
+                    4 => Some(3),
+                    _ => None,
+                };
+                if let Some(class) = class {
+                    band[idx - y0 * stride] =
+                        (i32::from(s) + i32::from(param.offsets[class])).clamp(0, max_value) as u16;
                 }
             }
         }
@@ -713,7 +749,17 @@ mod tests {
         assert_eq!(p[0].type_idx, 1);
         assert!(p[0].offsets.contains(&4));
         let mut filtered = rec;
-        apply_plane(&mut filtered, 64, 64, 64, 64, 8, |i| p[i], &mut Vec::new());
+        apply_plane(
+            &mut filtered,
+            64,
+            64,
+            64,
+            64,
+            8,
+            |i| p[i],
+            &mut Vec::new(),
+            &crate::pool::ThreadPool::new(2),
+        );
         assert_eq!(filtered, original);
     }
 
@@ -758,6 +804,7 @@ mod tests {
             8,
             |i| params[i].cb,
             &mut Vec::new(),
+            &crate::pool::ThreadPool::new(0),
         );
         apply_plane(
             &mut cr,
@@ -768,6 +815,7 @@ mod tests {
             8,
             |i| params[i].cr,
             &mut Vec::new(),
+            &crate::pool::ThreadPool::new(0),
         );
         assert_eq!(cb, orig_cb);
         assert_eq!(cr, orig_cr);

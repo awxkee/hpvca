@@ -30,6 +30,33 @@
 use crate::hevc_transform::{MAX_TB, T4, T8, T16, T32};
 use core::arch::aarch64::*;
 
+/// Occupied scan positions, odd parity and presence of a level above one.
+#[inline]
+pub(crate) fn sign_group_neon(block: &[i16], stride: usize, bits: &[u16; 16]) -> (u16, bool, bool) {
+    assert!(stride <= 32 && block.len() >= 3 * stride + 4);
+    // SAFETY: AArch64 has NEON. Each row holds four checked samples and
+    // both halves of the scan-bit table have exactly eight entries.
+    unsafe {
+        let p = block.as_ptr();
+        let lo = vcombine_s16(vld1_s16(p), vld1_s16(p.add(stride)));
+        let hi = vcombine_s16(vld1_s16(p.add(2 * stride)), vld1_s16(p.add(3 * stride)));
+        let mask = vorrq_u16(
+            vbicq_u16(vld1q_u16(bits.as_ptr()), vceqzq_s16(lo)),
+            vbicq_u16(vld1q_u16(bits.as_ptr().add(8)), vceqzq_s16(hi)),
+        );
+        let max = vmaxq_u16(
+            vreinterpretq_u16_s16(vabsq_s16(lo)),
+            vreinterpretq_u16_s16(vabsq_s16(hi)),
+        );
+        // Each scan bit occurs once, so adding the lanes also ORs them.
+        (
+            vaddvq_u16(mask),
+            vaddvq_s16(veorq_s16(lo, hi)) & 1 != 0,
+            vmaxvq_u16(max) > 1,
+        )
+    }
+}
+
 /// Prepare independent RDOQ terms in raster order. The caller sums them
 /// and prices CABAC in the original coefficient scan order.
 #[allow(clippy::too_many_arguments)]
