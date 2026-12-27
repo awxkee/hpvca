@@ -247,6 +247,40 @@ fn write_residual<W: CabacWriter>(
     sign_data_hiding: bool,
     transform_skip: bool,
 ) {
+    // A 4×4 block has exactly one coefficient group. Keep the size
+    // constant for this common trial so the group grid and neighbor
+    // bookkeeping compile away. Larger transforms share the general path.
+    let mut write = |log2| {
+        write_residual_block(
+            enc,
+            ctx,
+            coeffs,
+            log2,
+            is_luma,
+            scan_idx,
+            sign_data_hiding,
+            transform_skip,
+        );
+    };
+    if W::COUNT_BYPASS_ONLY && log2_ts == 2 {
+        write(2);
+    } else {
+        write(log2_ts);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_residual_block<W: CabacWriter>(
+    enc: &mut W,
+    ctx: &mut ContextSet,
+    coeffs: &[i16],
+    log2_ts: u32,
+    is_luma: bool,
+    scan_idx: u8,
+    sign_data_hiding: bool,
+    transform_skip: bool,
+) {
     let n_coeffs = (1usize << log2_ts) * (1usize << log2_ts);
     debug_assert!(coeffs.len() >= n_coeffs);
 

@@ -221,6 +221,31 @@ pub(crate) fn coeff_scan_offsets(log2_ts: u32, scan_idx: u8) -> &'static [u16] {
     }
 }
 
+/// Pack raster-order levels for the residual coder and report the coded
+/// block flag. The fixed 4×4 permutations compile to vector shuffles.
+#[inline]
+pub(crate) fn scan_levels(levels: &[i16], out: &mut [i16], log2_ts: u32, scan_idx: u8) -> bool {
+    debug_assert_eq!(out.len(), 1 << (2 * log2_ts));
+    if log2_ts == 2 {
+        let block = levels.first_chunk::<16>().unwrap();
+        let packed = match scan_idx {
+            0 => DIAG_SCAN_4X4.map(|(r, c)| block[4 * r + c]),
+            1 => *block,
+            2 => COEFF_SCAN_4_V.map(|(r, c)| block[4 * r + c]),
+            _ => unreachable!(),
+        };
+        out.copy_from_slice(&packed);
+        return packed != [0; 16];
+    }
+    let mut any = 0;
+    for (dst, &pos) in out.iter_mut().zip(coeff_scan_offsets(log2_ts, scan_idx)) {
+        let level = levels[usize::from(pos)];
+        *dst = level;
+        any |= level;
+    }
+    any != 0
+}
+
 /// Sub-block grid scan `(sbx, sby)` for a TB.
 pub(crate) fn sb_scan_for(log2_ts: u32, scan_idx: u8) -> &'static [(usize, usize)] {
     match (log2_ts, scan_idx) {
@@ -395,6 +420,28 @@ mod scan_tests {
                 assert_eq!(offsets.len(), scan.len());
                 for (&offset, &(row, col)) in offsets.iter().zip(scan) {
                     assert_eq!(usize::from(offset), (row << log2) + col);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_levels_match_coordinates_and_coded_flag() {
+        for log2 in 2..=5 {
+            let n = 1 << log2;
+            for idx in 0..=if log2 == 5 { 0 } else { 2 } {
+                let mut levels = vec![0i16; n * n];
+                let mut packed = vec![1i16; n * n];
+                assert!(!scan_levels(&levels, &mut packed, log2, idx));
+                assert_eq!(packed, levels);
+                levels[n * n - 1] = i16::MIN;
+                assert!(scan_levels(&levels, &mut packed, log2, idx));
+                for (i, v) in levels.iter_mut().enumerate() {
+                    *v = (i as i16).wrapping_mul(-37);
+                }
+                assert!(scan_levels(&levels, &mut packed, log2, idx));
+                for (&v, &(r, c)) in packed.iter().zip(coeff_scan(log2, idx)) {
+                    assert_eq!(v, levels[r * n + c]);
                 }
             }
         }

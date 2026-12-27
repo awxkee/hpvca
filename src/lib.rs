@@ -1215,7 +1215,7 @@ fn grid_global_aq_map(
         return (None, 0, false, screen);
     }
     let cqo = hevc::adaptive_chroma_qp_offset(&luma_yuv, chroma, false);
-    let transform_skip = hevc::transform_skip_for(&luma_yuv, qp, false);
+    let transform_skip = screen && hevc::transform_skip_enabled(qp, false);
     let map = aq::activity_aq_enabled(qp, false).then(|| grid_aq_offsets(&luma_yuv, qp));
     (map, cqo, transform_skip, screen)
 }
@@ -1232,7 +1232,7 @@ fn grid_global_aq_map_from_yuv(
         return (None, 0, false, screen);
     }
     let cqo = hevc::adaptive_chroma_qp_offset(yuv, yuv.chroma, false);
-    let transform_skip = hevc::transform_skip_for(yuv, qp, false);
+    let transform_skip = screen && hevc::transform_skip_enabled(qp, false);
     let map = aq::activity_aq_enabled(qp, false).then(|| grid_aq_offsets(yuv, qp));
     (map, cqo, transform_skip, screen)
 }
