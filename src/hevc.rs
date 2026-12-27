@@ -5275,6 +5275,7 @@ fn encode_region_substreams(
             initial,
             bit_depth,
             chroma,
+            pool,
         );
         analysis.traces = Vec::new();
         if let Some(recon) = recon_out {
@@ -5295,6 +5296,7 @@ fn encode_region_substreams(
         initial.clone(),
         bit_depth,
         chroma,
+        pool,
     );
     // With the choice open, also build the region without any SAO syntax; it
     // is cheap (a replay of recorded bins) and gives SAO's exact bit cost.
@@ -5307,6 +5309,7 @@ fn encode_region_substreams(
             initial,
             bit_depth,
             chroma,
+            pool,
         )
     });
     let sse_to_source = |ws: &crate::coder_scratch::CoderScratch| -> f64 {
@@ -5347,6 +5350,7 @@ fn encode_region_substreams(
         bit_depth,
         |i| params[i].y,
         &mut ws_ref.sao_apply,
+        pool,
     );
     if chroma {
         let (sub_w, sub_h) = (yuv.chroma.sub_w(), yuv.chroma.sub_h());
@@ -5360,6 +5364,7 @@ fn encode_region_substreams(
             bit_depth,
             |i| params[i].cb,
             &mut ws_ref.sao_apply,
+            pool,
         );
         crate::sao::apply_plane(
             &mut ws_ref.rec_cr,
@@ -5370,6 +5375,7 @@ fn encode_region_substreams(
             bit_depth,
             |i| params[i].cr,
             &mut ws_ref.sao_apply,
+            pool,
         );
     }
     // SAO stays only if the distortion it removes is worth its bits.
@@ -5412,6 +5418,7 @@ fn encode_region_substreams(
 /// single substream of a non-WPP region starts from `initial`, and each WPP
 /// row starts from the row above's state after its second CTU (§9.3.2.4), or
 /// from `initial` when that row is too narrow to have one.
+#[allow(clippy::too_many_arguments)]
 fn replay_with_sao(
     traces: &[Vec<u16>],
     // `None` leaves the SAO syntax out altogether, for a slice whose header
@@ -5422,63 +5429,114 @@ fn replay_with_sao(
     initial: ContextSet,
     bit_depth: u8,
     chroma: bool,
+    pool: &crate::pool::ThreadPool,
 ) -> Vec<Vec<u8>> {
-    use crate::cabac::bin_trace::{BYPASS, MARKER, REGULAR, SAO_BEGIN, SAO_END, TERMINATE};
-    let mut substreams = Vec::with_capacity(traces.len());
-    let mut row_sync: Option<ContextSet> = None;
-    let mut ctu = 0usize;
-    for trace in traces {
-        let mut enc = CabacEncoder::new();
-        let mut ctx = match row_sync.take() {
-            Some(synced) if wpp => synced,
-            _ => initial.clone(),
-        };
-        let mut in_recorded_sao = false;
-        for &record in trace {
-            let payload = record >> 2;
-            match record & 3 {
-                MARKER if payload == SAO_BEGIN => {
-                    let (row, col) = (ctu / ctus_x, ctu % ctus_x);
-                    if wpp && col == 2 {
-                        row_sync = Some(ctx.clone());
-                    }
-                    if let Some(params) = params {
-                        crate::sao::encode_ctu(
-                            &mut enc,
-                            &mut ctx,
-                            &params[ctu],
-                            col > 0,
-                            row > 0,
-                            bit_depth,
-                            chroma,
-                        );
-                    }
-                    ctu += 1;
-                    in_recorded_sao = true;
-                }
-                MARKER => {
-                    debug_assert_eq!(payload, SAO_END);
-                    in_recorded_sao = false;
-                }
-                _ if in_recorded_sao => {}
-                REGULAR => enc.encode_bin_with_state(
-                    ((payload >> 7) & 1) as u8,
-                    (payload & 63) as u8,
-                    ((payload >> 6) & 1) as u8,
-                ),
-                BYPASS => enc.encode_bypass(payload as u8),
-                TERMINATE => enc.encode_terminate(payload as u8),
-                _ => unreachable!(),
-            }
-        }
-        if wpp && ctus_x == 2 {
-            // The sync point is after the row's second CTU, which is its last.
-            row_sync = Some(ctx);
-        }
-        substreams.push(enc.finish());
+    if !wpp || traces.len() < 2 {
+        let mut ctu = 0usize;
+        let substreams = traces
+            .iter()
+            .map(|trace| {
+                let ctx = initial.clone();
+                let (bytes, coded) =
+                    replay_substream(trace, params, ctu, ctus_x, ctx, bit_depth, chroma);
+                ctu += coded;
+                bytes
+            })
+            .collect();
+        debug_assert!(params.is_none_or(|params| ctu == params.len()));
+        return substreams;
     }
-    debug_assert!(params.is_none_or(|params| ctu == params.len()));
+    // A WPP substream is one CTU row. Only the SAO contexts link the rows, and
+    // they depend on nothing but the SAO syntax of each row's first two CTUs,
+    // so the state every row starts from is known before any row is coded and
+    // the rows replay independently, in parallel, to the same bytes.
+    let mut starts = Vec::with_capacity(traces.len());
+    let mut ctx = initial.clone();
+    for row in 0..traces.len() {
+        starts.push(ctx.clone());
+        let Some(params) = params else { continue };
+        if ctus_x < 2 {
+            // Too narrow for a sync point: every row starts from `initial`.
+            continue;
+        }
+        let mut sink = crate::cabac::engine::CabacContextUpdater;
+        for col in 0..2 {
+            crate::sao::encode_ctu(
+                &mut sink,
+                &mut ctx,
+                &params[row * ctus_x + col],
+                col > 0,
+                row > 0,
+                bit_depth,
+                chroma,
+            );
+        }
+    }
+    let mut substreams = vec![Vec::new(); traces.len()];
+    pool.scoped(|scope| {
+        for (row, ((out, trace), ctx)) in substreams.iter_mut().zip(traces).zip(starts).enumerate()
+        {
+            scope.spawn(move || {
+                let (bytes, coded) =
+                    replay_substream(trace, params, row * ctus_x, ctus_x, ctx, bit_depth, chroma);
+                assert_eq!(coded, ctus_x, "a WPP substream is one CTU row");
+                *out = bytes;
+            });
+        }
+    });
     substreams
+}
+
+/// Replay one substream whose first CTU is `first_ctu` (raster order), with
+/// the SAO contexts starting from `ctx`. Returns its bytes and CTU count.
+fn replay_substream(
+    trace: &[u16],
+    params: Option<&[crate::sao::SaoCtu]>,
+    first_ctu: usize,
+    ctus_x: usize,
+    mut ctx: ContextSet,
+    bit_depth: u8,
+    chroma: bool,
+) -> (Vec<u8>, usize) {
+    use crate::cabac::bin_trace::{BYPASS, MARKER, REGULAR, SAO_BEGIN, SAO_END, TERMINATE};
+    let mut enc = CabacEncoder::new();
+    let mut ctu = first_ctu;
+    let mut in_recorded_sao = false;
+    for &record in trace {
+        let payload = record >> 2;
+        match record & 3 {
+            MARKER if payload == SAO_BEGIN => {
+                let (row, col) = (ctu / ctus_x, ctu % ctus_x);
+                if let Some(params) = params {
+                    crate::sao::encode_ctu(
+                        &mut enc,
+                        &mut ctx,
+                        &params[ctu],
+                        col > 0,
+                        row > 0,
+                        bit_depth,
+                        chroma,
+                    );
+                }
+                ctu += 1;
+                in_recorded_sao = true;
+            }
+            MARKER => {
+                debug_assert_eq!(payload, SAO_END);
+                in_recorded_sao = false;
+            }
+            _ if in_recorded_sao => {}
+            REGULAR => enc.encode_bin_with_state(
+                ((payload >> 7) & 1) as u8,
+                (payload & 63) as u8,
+                ((payload >> 6) & 1) as u8,
+            ),
+            BYPASS => enc.encode_bypass(payload as u8),
+            TERMINATE => enc.encode_terminate(payload as u8),
+            _ => unreachable!(),
+        }
+    }
+    (enc.finish(), ctu - first_ctu)
 }
 
 /// Post-emulation-prevention byte length of each substream as it will appear in the

@@ -263,6 +263,7 @@ pub(crate) fn rgb_to_yuv(
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        1,
     )
 }
 
@@ -280,6 +281,8 @@ pub(crate) fn rgb_to_yuv_into(
     mut y_plane: Vec<u16>,
     mut cb_plane: Vec<u16>,
     mut cr_plane: Vec<u16>,
+    // Threads the conversion may use, the caller's included.
+    threads: usize,
 ) -> Yuv {
     let w = width as usize;
     let h = height as usize;
@@ -334,6 +337,81 @@ pub(crate) fn rgb_to_yuv_into(
     cr_plane.clear();
     cr_plane.resize(cw * ch, 0u16);
 
+    // Bands of whole chroma rows convert independently, so a large picture is
+    // split across threads; the samples do not depend on the split.
+    const MIN_PARALLEL_PIXELS: usize = 1 << 20;
+    const MIN_BAND_ROWS: usize = 64;
+    let bands = if w * h >= MIN_PARALLEL_PIXELS {
+        threads.min(h / MIN_BAND_ROWS).max(1)
+    } else {
+        1
+    };
+    if bands == 1 {
+        convert_band(
+            rgb,
+            w,
+            chroma,
+            matrix,
+            neutral,
+            maxv,
+            &mut y_plane,
+            &mut cb_plane,
+            &mut cr_plane,
+        );
+    } else {
+        let band_rows = h.div_ceil(bands).next_multiple_of(sh);
+        std::thread::scope(|scope| {
+            let mut jobs = rgb
+                .chunks(band_rows * w * 3)
+                .zip(y_plane.chunks_mut(band_rows * w))
+                .zip(cb_plane.chunks_mut(band_rows / sh * cw))
+                .zip(cr_plane.chunks_mut(band_rows / sh * cw));
+            // The calling thread takes the first band itself.
+            let first = jobs.next();
+            for (((src, y), cb), cr) in jobs {
+                scope.spawn(move || {
+                    convert_band(src, w, chroma, matrix, neutral, maxv, y, cb, cr);
+                });
+            }
+            if let Some((((src, y), cb), cr)) = first {
+                convert_band(src, w, chroma, matrix, neutral, maxv, y, cb, cr);
+            }
+        });
+    }
+
+    Yuv {
+        y: y_plane,
+        cb: cb_plane,
+        cr: cr_plane,
+        width,
+        height,
+        display_w: width,
+        display_h: height,
+        chroma,
+        bit_depth,
+    }
+}
+
+/// Convert the rows of `rgb` (`w` pixels wide, 3 samples each) into their luma
+/// and chroma rows. A band starts on a chroma row boundary, so only a
+/// picture's last band can end on a partial one.
+#[allow(clippy::too_many_arguments)]
+fn convert_band(
+    rgb: &[u16],
+    w: usize,
+    chroma: ChromaFormat,
+    matrix: &YcbcrMatrix,
+    neutral: i32,
+    maxv: i32,
+    y_plane: &mut [u16],
+    cb_plane: &mut [u16],
+    cr_plane: &mut [u16],
+) {
+    let h = rgb.len() / (w * 3);
+    let sw = chroma.sub_w();
+    let sh = chroma.sub_h();
+    let cw = w.div_ceil(sw);
+    let ch = h.div_ceil(sh);
     for (y_row, src) in y_plane.chunks_exact_mut(w).zip(rgb.chunks_exact(w * 3)) {
         for (y_out, px) in y_row.iter_mut().zip(src.as_chunks::<3>().0) {
             *y_out = matrix
@@ -371,18 +449,6 @@ pub(crate) fn rgb_to_yuv_into(
             *cb_out = chroma_from_sum(cb_sum, log2_count, neutral, maxv);
             *cr_out = chroma_from_sum(cr_sum, log2_count, neutral, maxv);
         }
-    }
-
-    Yuv {
-        y: y_plane,
-        cb: cb_plane,
-        cr: cr_plane,
-        width,
-        height,
-        display_w: width,
-        display_h: height,
-        chroma,
-        bit_depth,
     }
 }
 

@@ -29,6 +29,39 @@
 
 use core::arch::x86_64::*;
 
+/// Occupied scan positions, odd parity and presence of a level above one.
+#[inline]
+pub(crate) fn sign_group_sse2(block: &[i16], stride: usize, bits: &[u16; 16]) -> (u16, bool, bool) {
+    assert!(stride <= 32 && block.len() >= 3 * stride + 4);
+    // SAFETY: SSE2 is baseline on x86-64. Each row load reads four checked
+    // samples. The unaligned table loads each read eight of its 16 entries.
+    unsafe {
+        let row = |y| _mm_loadl_epi64(block.as_ptr().add(y * stride).cast());
+        let lo = _mm_unpacklo_epi64(row(0), row(1));
+        let hi = _mm_unpacklo_epi64(row(2), row(3));
+        let occupied = |v, offset| {
+            _mm_andnot_si128(
+                _mm_cmpeq_epi16(v, _mm_setzero_si128()),
+                _mm_loadu_si128(bits.as_ptr().add(offset).cast()),
+            )
+        };
+        let mask = _mm_or_si128(occupied(lo, 0), occupied(hi, 8));
+        let mask = _mm_or_si128(mask, _mm_srli_si128::<8>(mask));
+        let mask = _mm_or_si128(mask, _mm_srli_si128::<4>(mask));
+        let mask = _mm_or_si128(mask, _mm_srli_si128::<2>(mask));
+        let odd = _mm_movemask_epi8(_mm_slli_epi16::<15>(_mm_xor_si128(lo, hi)));
+        let large = _mm_or_si128(
+            _mm_cmpgt_epi16(_mm_max_epi16(lo, hi), _mm_set1_epi16(1)),
+            _mm_cmplt_epi16(_mm_min_epi16(lo, hi), _mm_set1_epi16(-1)),
+        );
+        (
+            _mm_cvtsi128_si32(mask) as u16,
+            odd.count_ones() & 1 != 0,
+            _mm_movemask_epi8(large) != 0,
+        )
+    }
+}
+
 /// Prepare independent RDOQ terms in raster order. The RDOQ loop still
 /// accumulates the floating-point costs in the original reverse scan order.
 #[allow(clippy::too_many_arguments)]

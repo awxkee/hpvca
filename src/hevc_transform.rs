@@ -1295,7 +1295,9 @@ fn rdoq_block<const FOUR: bool>(
         // Later groups are empty. The HDQ repair checks the span in each
         // group, so it also handles a single remaining unit level directly.
         let active = &positions[..best_last_p1.next_multiple_of(GROUP_SIZE)];
-        sign_bit_hiding_hdq(levels, coeff, n, active, qp, bit_depth, scaling, false);
+        sign_bit_hiding_hdq(
+            levels, coeff, n, scan_idx, active, qp, bit_depth, scaling, false,
+        );
     }
     true
 }
@@ -1428,7 +1430,58 @@ fn quantize_impl_into(
         && let Some(scan_idx) = sign_hiding_scan
     {
         let scan = crate::dct::coeff_scan_offsets(n.trailing_zeros(), scan_idx);
-        sign_bit_hiding_hdq(out, coeff, n, scan, qp, bit_depth, scaling, true);
+        sign_bit_hiding_hdq(out, coeff, n, scan_idx, scan, qp, bit_depth, scaling, true);
+    }
+}
+
+/// One bit per occupied position in the group's scan order, the parity of
+/// the level sum, and whether any magnitude clears the greater1 carry.
+#[inline]
+fn sign_group(levels: &[i16; MAX_TB], n: usize, group: &[u16], scan_idx: u8) -> (u16, bool, bool) {
+    #[cfg(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "x86_64", feature = "avx")
+    ))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        use crate::avx::sign_group_sse2 as summarize;
+        #[cfg(target_arch = "aarch64")]
+        use crate::neon::sign_group_neon as summarize;
+
+        // All scans start at the upper left of a 4×4 group. Assign each raster
+        // lane its scan bit so the SIMD paths can load four contiguous rows.
+        static BITS: [[u16; 16]; 3] = {
+            let mut bits = [[0; 16]; 3];
+            let mut k = 0;
+            while k < 16 {
+                let (r, c) = crate::dct::DIAG_SCAN_4X4[k];
+                bits[0][r * 4 + c] = 1 << k;
+                bits[1][k] = 1 << k;
+                bits[2][(k % 4) * 4 + k / 4] = 1 << k;
+                k += 1;
+            }
+            bits
+        };
+        let block = &levels[usize::from(group[0])..];
+        let bits = &BITS[usize::from(scan_idx)];
+        summarize(block, n, bits)
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "x86_64", feature = "avx")
+    )))]
+    {
+        debug_assert!(scan_idx < 3 && n >= 4);
+        let mut mask = 0;
+        let mut parity = 0;
+        let mut large = false;
+        for (k, &pos) in group.iter().enumerate() {
+            let level = levels[usize::from(pos)];
+            mask |= u16::from(level != 0) << k;
+            parity ^= level;
+            large |= level.unsigned_abs() > 1;
+        }
+        (mask, parity & 1 != 0, large)
     }
 }
 
@@ -1437,6 +1490,7 @@ fn sign_bit_hiding_hdq(
     levels: &mut [i16; MAX_TB],
     coeff: &[i32],
     n: usize,
+    scan_idx: u8,
     scan: &[u16],
     qp: u8,
     bit_depth: u8,
@@ -1445,6 +1499,10 @@ fn sign_bit_hiding_hdq(
 ) {
     const GROUP_SIZE: usize = 16;
     const SBH_THRESHOLD: usize = 4;
+    const SIMD_GROUPS: bool = cfg!(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "x86_64", feature = "avx")
+    ));
 
     let num_coeffs = n * n;
     debug_assert_eq!(num_coeffs % GROUP_SIZE, 0);
@@ -1458,45 +1516,50 @@ fn sign_bit_hiding_hdq(
 
     let mut found_last_group = false;
     for group in scan.as_chunks::<GROUP_SIZE>().0.iter().rev() {
-        // The first offset is the top left of the 4×4 group for every
-        // scan direction. Four row loads provide both occupancy and parity.
         let row_major = |i: usize| usize::from(group[i]);
-        let start = row_major(0);
-        let mut occupied = [0i16; 4];
-        let mut parity = [0i16; 4];
-        for k in 0..4 {
-            let start = start + k * n;
-            let row = &levels[start..start + 4];
-            for j in 0..4 {
-                occupied[j] |= row[j];
-                parity[j] ^= row[j];
-            }
-        }
-        if occupied == [0; 4] {
-            continue;
-        }
-        let Some(first_nz) = (0..GROUP_SIZE).find(|&i| levels[row_major(i)] != 0) else {
-            continue;
-        };
         let is_last_group = !found_last_group;
-        found_last_group = true;
-
-        // The low bit of the XOR is the parity of the absolute-level sum.
-        let sum = i32::from(parity[0] ^ parity[1] ^ parity[2] ^ parity[3]);
-        let first_pos = row_major(first_nz);
-        let sign_bit = (levels[first_pos] < 0) as i32;
-        if sign_bit == (sum & 1) {
-            continue;
-        }
-
-        // Only a parity mismatch needs the span and a repair search.
-        let last_nz = (0..GROUP_SIZE)
-            .rev()
-            .find(|&i| levels[row_major(i)] != 0)
-            .expect("non-empty coefficient group has a last coefficient");
-        if last_nz - first_nz < SBH_THRESHOLD {
-            continue;
-        }
+        let (first_nz, last_nz, sign_bit) = if SIMD_GROUPS {
+            let (mask, odd, _) = sign_group(levels, n, group, scan_idx);
+            if mask == 0 {
+                continue;
+            }
+            found_last_group = true;
+            let (first, last) = group_span(mask);
+            let negative = levels[row_major(first)] < 0;
+            if (last - first < SBH_THRESHOLD) | (negative == odd) {
+                continue;
+            }
+            (first, last, negative)
+        } else {
+            // With scalar loads, check parity before looking for the last
+            // coefficient. Most groups don't need a repair.
+            let mut occupied = [0i16; 4];
+            let mut parity = [0i16; 4];
+            for k in 0..4 {
+                let start = row_major(0) + k * n;
+                let row = &levels[start..start + 4];
+                for j in 0..4 {
+                    occupied[j] |= row[j];
+                    parity[j] ^= row[j];
+                }
+            }
+            if occupied == [0; 4] {
+                continue;
+            }
+            found_last_group = true;
+            let nonzero = |&i: &usize| levels[row_major(i)] != 0;
+            let first = (0..GROUP_SIZE).find(nonzero).unwrap();
+            let negative = levels[row_major(first)] < 0;
+            let sum = parity[0] ^ parity[1] ^ parity[2] ^ parity[3];
+            if negative == (sum & 1 != 0) {
+                continue;
+            }
+            let last = (0..GROUP_SIZE).rfind(nonzero).unwrap();
+            if last - first < SBH_THRESHOLD {
+                continue;
+            }
+            (first, last, negative)
+        };
         let search_top = if is_last_group {
             last_nz
         } else {
@@ -1506,32 +1569,39 @@ fn sign_bit_hiding_hdq(
         let mut best_pos = 0;
         let mut best_delta = 0;
 
-        for i in (0..=search_top).rev() {
+        let mut consider = |i: usize| {
             let pos = row_major(i);
             let level = levels[pos];
             let scaled = i64::from(coeff[pos].unsigned_abs()) * cs.qs(pos);
-            let error = if use_rounded_magnitude {
+            let delta = if use_rounded_magnitude {
                 // Subtracting the rounded multiple of 2^q leaves the low
                 // bits of the biased product minus the bias, even at clipping.
-                ((scaled + quant_offset) & ((1 << q_bits) - 1)) - quant_offset
+                (((scaled + quant_offset) & ((1 << q_bits) - 1)) - quant_offset) >> q_bits_8
             } else {
-                scaled - (i64::from(level.unsigned_abs()) << q_bits)
+                // The reconstruction term is a multiple of 2^q_bits.
+                (scaled >> q_bits_8) - (i64::from(level.unsigned_abs()) << 8)
             };
-            let delta = error >> q_bits_8;
 
             // The preferred adjustment costs -|delta|. A zero level
             // always has nonnegative delta, including in the dead zone.
             // Keep the reverse scan and strict comparison for ties.
             let error = delta.abs();
             let removes_first = (i == first_nz) & (level.unsigned_abs() == 1) & (delta <= 0);
-            let changes_sign = (i < first_nz) & (i32::from(coeff[pos] < 0) != sign_bit);
+            let changes_sign = (i < first_nz) & ((coeff[pos] < 0) != sign_bit);
             if (error > best_error) & !removes_first & !changes_sign {
                 best_error = error;
                 best_pos = pos;
                 best_delta = delta;
             }
+        };
+        // Above the first nonzero neither sign restriction can apply.
+        // Keep the reverse visit order across the two ranges for ties.
+        for i in (first_nz + 1..=search_top).rev() {
+            consider(i);
         }
-
+        for i in (0..=first_nz).rev() {
+            consider(i);
+        }
         debug_assert!(best_error >= 0);
         let pos = best_pos;
         let best_change = if (levels[pos] == 0 || best_delta > 0)
@@ -2172,7 +2242,7 @@ mod tests {
                 for (qp, depth) in [(4, 8), (22, 8), (31, 10), (42, 12)] {
                     let direct = quantize_with_sign_hiding(&coeff, n, qp, depth, idx);
                     let mut split = quantize(&coeff, n, qp, depth);
-                    sign_bit_hiding_hdq(&mut split, &coeff, n, scan, qp, depth, None, false);
+                    sign_bit_hiding_hdq(&mut split, &coeff, n, idx, scan, qp, depth, None, false);
                     assert_eq!(split, direct);
                 }
             }
@@ -2512,6 +2582,72 @@ mod tests {
     }
 
     #[test]
+    fn sign_group_matches_scan_for_every_lane() {
+        let mut levels = [0i16; MAX_TB];
+        for log2 in 2..=5 {
+            let n = 1 << log2;
+            for scan_idx in 0..=if n == 32 { 0 } else { 2 } {
+                let scan = crate::dct::coeff_scan_offsets(log2, scan_idx);
+                for group in scan.chunks_exact(16) {
+                    for (k, &pos) in group.iter().enumerate() {
+                        for v in [1, -1, 2, -3, i16::MIN, i16::MAX] {
+                            levels[usize::from(pos)] = v;
+                            assert_eq!(
+                                sign_group(&levels, n, group, scan_idx),
+                                (1 << k, v & 1 != 0, v.unsigned_abs() > 1)
+                            );
+                        }
+                        levels[usize::from(pos)] = 0;
+                    }
+                    for &pos in group {
+                        levels[usize::from(pos)] = -1;
+                    }
+                    assert_eq!(
+                        sign_group(&levels, n, group, scan_idx),
+                        (u16::MAX, false, false)
+                    );
+                    for &pos in group {
+                        levels[usize::from(pos)] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sign_edit_matches_partition_on_proxy_and_full_cost_ties() {
+        for len in 1..=32 {
+            for period in [1, 3, 7, 32] {
+                let edits: Vec<SignEdit> = (0..len)
+                    .map(|i| {
+                        let proxy = ((i * 13 + 3) % period) as f32 - 2.0;
+                        (proxy, (i / 2) as u8, if i % 2 == 0 { 1 } else { -1 })
+                    })
+                    .collect();
+                let mut reference = edits.clone();
+                if len > SBH_RD_TOP_M {
+                    reference.select_nth_unstable_by(SBH_RD_TOP_M - 1, |a, b| a.0.total_cmp(&b.0));
+                }
+                for full_period in [1, 2, 5, 32] {
+                    let cost = |k: usize, new: i16| (2 * k + usize::from(new < 0)) % full_period;
+                    let expected = reference
+                        .iter()
+                        .take(SBH_RD_TOP_M)
+                        .min_by_key(|&&(_, k, new)| cost(usize::from(k), new))
+                        .map(|&(_, k, new)| (usize::from(k), new));
+                    let actual = best_sign_edit(&mut edits.clone(), |k, new| {
+                        (cost(k, new) as f32, (k, new))
+                    });
+                    assert_eq!(
+                        actual, expected,
+                        "len={len}, period={period}, full={full_period}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sign_hiding_keeps_the_highest_legal_scan_position_on_ties() {
         // QP 4 at 8 bits has a step of 32 for a 4x4 block. The first
         // level is negative and the sum is even, so a repair is required.
@@ -2536,6 +2672,7 @@ mod tests {
                 &mut levels,
                 &coeff,
                 4,
+                scan_idx,
                 crate::dct::coeff_scan_offsets(2, scan_idx),
                 4,
                 8,
@@ -2565,6 +2702,7 @@ mod tests {
             &mut levels,
             &coeff,
             4,
+            0,
             crate::dct::coeff_scan_offsets(2, 0),
             22,
             8,
@@ -2603,6 +2741,7 @@ mod tests {
             &mut levels,
             &coeff,
             8,
+            0,
             crate::dct::coeff_scan_offsets(3, 0),
             22,
             8,
@@ -2778,6 +2917,8 @@ struct GroupRate {
 }
 
 impl GroupRate {
+    const C1_FLAGS: u32 = 8;
+
     #[inline]
     fn empty(rice: u32) -> Self {
         Self {
@@ -2819,9 +2960,8 @@ impl GroupRate {
             c1, c1_idx, rice, ..
         } = self;
         debug_assert!(abs_level > 0);
-        const C1_FLAGS: u32 = 8;
         // These levels code only a sign plus their Rice remainder.
-        if c1_idx >= C1_FLAGS {
+        if c1_idx >= Self::C1_FLAGS {
             return 1.0 + coeff_remaining_bits(abs_level - 1, rice);
         }
         let greater1 = ctx.coeff_abs_level_greater1[ctx_set * 4 + c1 as usize];
@@ -2925,6 +3065,74 @@ fn price_group(
 /// 8 −0.75%, 4 −0.83%, all within noise, so 4 it is.
 const SBH_RD_TOP_M: usize = 4;
 
+type SignEdit = (f32, u8, i16);
+
+/// Keep the four smallest proxy costs without partitioning the entire list.
+/// The low bits identify the edit. Use the original selection order if a
+/// tie crosses the cutoff, since that determines which edits are priced.
+#[inline]
+fn sign_shortlist(edits: &[SignEdit]) -> Option<[SignEdit; SBH_RD_TOP_M]> {
+    if edits.len() <= SBH_RD_TOP_M {
+        return None;
+    }
+    let mut keys = [u64::MAX; SBH_RD_TOP_M];
+    let mut next = u64::MAX;
+    for (i, &(cost, _, _)) in edits.iter().enumerate() {
+        // Map f32::total_cmp order to an unsigned key, including signed zero.
+        let bits = cost.to_bits();
+        let order = if cost.is_sign_negative() {
+            !bits
+        } else {
+            bits ^ (1 << 31)
+        };
+        let mut key = (u64::from(order) << 32) | i as u64;
+        keys = keys.map(|old| {
+            let lower = key.min(old);
+            key = key.max(old);
+            lower
+        });
+        next = next.min(key);
+    }
+    if keys[SBH_RD_TOP_M - 1] >> 32 == next >> 32 {
+        return None;
+    }
+    Some(keys.map(|key| edits[key as u32 as usize]))
+}
+
+/// Full costs can tie even if proxy costs are distinct. In that case
+/// reproduce the partition's visit order so the same first minimum wins.
+#[inline]
+fn best_sign_edit<T>(
+    edits: &mut [SignEdit],
+    mut price: impl FnMut(usize, i16) -> (f32, T),
+) -> Option<T> {
+    let mut choose = |list: &[SignEdit]| {
+        let mut best_cost = f32::MAX;
+        let mut best = None;
+        let mut tied = false;
+        for &(_, k, new) in list {
+            let (cost, edit) = price(usize::from(k), new);
+            if cost < best_cost {
+                best_cost = cost;
+                best = Some(edit);
+                tied = false;
+            } else if cost == best_cost {
+                tied = true;
+            }
+        }
+        (best, tied)
+    };
+    if let Some(list) = sign_shortlist(edits)
+        && let (winner, false) = choose(&list)
+    {
+        return winner;
+    }
+    if edits.len() > SBH_RD_TOP_M {
+        edits.select_nth_unstable_by(SBH_RD_TOP_M - 1, |a, b| a.0.total_cmp(&b.0));
+    }
+    choose(&edits[..edits.len().min(SBH_RD_TOP_M)]).0
+}
+
 /// Rate-distortion aware sign-data-hiding repair.
 ///
 /// For every coefficient group whose parity disagrees with the sign to hide,
@@ -2968,19 +3176,11 @@ fn rd_sign_hiding_repair(
     for (group, &(sbx, sby)) in groups.iter().enumerate().rev() {
         carry_in[group] = carry;
         let gs = group * GROUP_SIZE;
-        let mut mask = 0u16;
-        let mut sum = 0i32;
-        let mut max = 0u16;
-        for k in 0..GROUP_SIZE {
-            let level = levels[idx(gs + k)];
-            mask |= u16::from(level != 0) << k;
-            sum += i32::from(level);
-            max = max.max(level.unsigned_abs());
-        }
+        let (mask, odd, large) = sign_group(levels, n, &p.positions[gs..gs + GROUP_SIZE], scan_idx);
         nonzero[group] = mask;
         if mask != 0 {
             let (first, last) = group_span(mask);
-            if last - first >= 4 && i32::from(levels[idx(gs + first)] < 0) != (sum & 1) {
+            if last - first >= 4 && (levels[idx(gs + first)] < 0) != odd {
                 mismatches |= 1 << group;
             }
         }
@@ -2989,7 +3189,7 @@ fn rd_sign_hiding_repair(
         prev_csbf[group] = coded_group_neighbors(coded, grid, sbx, sb_side);
         coded |= u64::from(mask != 0) << grid;
         // A level above one sets c1 to zero for the rest of the group.
-        carry = i32::from(max <= 1);
+        carry = i32::from(!large);
     }
 
     let last_rate = |sp| {
@@ -3057,8 +3257,11 @@ fn rd_sign_hiding_repair(
             prev_csbf[group],
             true,
         );
+        // Save the two additions separately. Folding them into one would
+        // round the fractional rate at a different point.
+        let mut original_bins = [[0f32; 2]; GROUP_SIZE];
         let mut rate_in = [rate; GROUP_SIZE];
-        let mut cands: [(f32, u8, i16); 2 * GROUP_SIZE] = [(0.0, 0, 0); 2 * GROUP_SIZE];
+        let mut cands: [SignEdit; 2 * GROUP_SIZE] = [(0.0, 0, 0); 2 * GROUP_SIZE];
         let mut start = cands.len();
         let negative = levels[idx(gs + first_k)] < 0;
         // Price ±1 edits with the rate state already available at k.
@@ -3124,6 +3327,7 @@ fn rd_sign_hiding_repair(
                     add(old + sign);
                 }
             }
+            original_bins[k] = [old_sig, old_bits];
             rate.bits += old_sig;
             if old != 0 {
                 rate.bits += old_bits;
@@ -3135,14 +3339,10 @@ fn rd_sign_hiding_repair(
             prefix_dist[k + 1] = prefix_dist[k] + dist_k[k];
         }
         let cands = &mut cands[start..];
-        if cands.len() > SBH_RD_TOP_M {
-            cands.select_nth_unstable_by(SBH_RD_TOP_M - 1, |a, b| a.0.total_cmp(&b.0));
-        }
-        let n_full = cands.len().min(SBH_RD_TOP_M);
-
         // An edit reuses the unchanged high positions. The lower positions
         // already live in scan order, and only the first or final replayed
         // position can have an inferred significance flag.
+        let original = rate;
         let replay_rate = |k: usize, new: i16, last_rel: usize, candidate_mask: u16| {
             let mut rate = rate_in[k];
             let add_level = |r: &mut GroupRate, level: u32| {
@@ -3158,21 +3358,43 @@ fn rd_sign_hiding_repair(
             if level != 0 {
                 add_level(&mut rate, level);
             }
-            let first_coded = usize::from(infer_pos0 && top != 0);
-            for (&level, sig) in lv[first_coded..top]
-                .iter()
-                .zip(&sig_bits[first_coded..top])
-                .rev()
+            // Below the edit, a matching c1 and Rice state gives the
+            // original level costs if the first eight flags also line up.
+            // A single edit changes the nonzero count by at most one.
+            // With fewer than eight originally, both counts fit. Once both
+            // have reached eight, neither codes any more greater1 flags.
+            let base = rate_in[top.saturating_sub(1)];
+            let same_flags = (base.c1_idx == rate.c1_idx)
+                | (original.c1_idx < GroupRate::C1_FLAGS)
+                | (base.c1_idx.min(rate.c1_idx) >= GroupRate::C1_FLAGS);
+            if (top != 0)
+                & !infer_pos0
+                & (rate.c1 == base.c1)
+                & (rate.rice == base.rice)
+                & same_flags
             {
-                if level == 0 {
-                    rate.bits += sig[0];
-                } else {
-                    rate.bits += sig[1];
-                    add_level(&mut rate, u32::from(level.unsigned_abs()));
+                for &[sig, bits] in original_bins[..top].iter().rev() {
+                    rate.bits += sig;
+                    rate.bits += bits;
                 }
-            }
-            if first_coded != 0 {
-                add_level(&mut rate, u32::from(lv[0].unsigned_abs()));
+                rate.c1 = original.c1;
+            } else {
+                let first_coded = usize::from(infer_pos0 && top != 0);
+                for (&level, sig) in lv[first_coded..top]
+                    .iter()
+                    .zip(&sig_bits[first_coded..top])
+                    .rev()
+                {
+                    if level == 0 {
+                        rate.bits += sig[0];
+                    } else {
+                        rate.bits += sig[1];
+                        add_level(&mut rate, u32::from(level.unsigned_abs()));
+                    }
+                }
+                if first_coded != 0 {
+                    add_level(&mut rate, u32::from(lv[0].unsigned_abs()));
+                }
             }
             let (first, last) = group_span(candidate_mask);
             if last - first >= 4 {
@@ -3182,10 +3404,7 @@ fn rd_sign_hiding_repair(
         };
 
         // Full pricing of the shortlisted candidates under the group model.
-        let mut best_cost = f32::MAX;
-        let mut best = None;
-        for &(_, k, new) in cands[..n_full].iter() {
-            let k = k as usize;
+        let best = best_sign_edit(cands, |k, new| {
             let pos = idx(gs + k);
             let candidate_mask = (mask & !(1 << k)) | (u16::from(new != 0) << k);
             let new_last = if group == last_group {
@@ -3203,11 +3422,8 @@ fn rd_sign_hiding_repair(
                 .iter()
                 .fold(prefix_dist[k] + changed, |sum, &term| sum + term);
             let cost = dist + lambda * bits;
-            if cost < best_cost {
-                best_cost = cost;
-                best = Some((pos, new, new_last, carry_out));
-            }
-        }
+            (cost, (pos, new, new_last, carry_out))
+        });
         if let Some((pos, new, new_last, carry_out)) = best {
             levels[pos] = new;
             last = new_last;

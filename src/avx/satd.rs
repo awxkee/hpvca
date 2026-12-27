@@ -30,7 +30,7 @@
 use core::arch::x86_64::*;
 
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn satd_avx2(orig: &[u16], pred: &[u16], n: usize) -> u32 {
+pub(crate) fn satd_avx2(orig: &[u16], pred: &[u16], n: usize) -> u32 {
     match n {
         4 => satd_n::<4>(orig, pred),
         8 => satd_n::<8>(orig, pred),

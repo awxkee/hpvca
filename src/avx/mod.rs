@@ -47,7 +47,7 @@ pub(crate) use dequant::{dequantize_avx2, dequantize_scaled_avx2};
 pub(crate) use motion::{
     bi_average_avx2, bi_average_sse41, interpolate_avx2, interpolate_sse41, sad_avx2, sad_sse41,
 };
-pub(crate) use rdoq::prepare_rdoq_avx2;
+pub(crate) use rdoq::{prepare_rdoq_avx2, sign_group_sse2};
 pub(crate) use satd::satd_avx2;
 pub(crate) use transform::{fwd_transform_avx2, inv_transform_avx2};
 pub(crate) use weighted_sse::{block_sse_avx2_fma, plane_sse_avx2_fma, weighted_sse_avx2_fma};

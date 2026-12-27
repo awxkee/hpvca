@@ -750,6 +750,11 @@ fn encode_rgb_wide(
     // GBR packing is what makes the RGB round trip bit-exact; the YCbCr lossless
     // mode deliberately gives that up for a Main-profile-compatible format.
     let pack_gbr = cfg.lossless && !cfg.lossless_ycbcr;
+    let conv_threads = if cfg.parallelism == ParallelismStrategy::Single {
+        1
+    } else {
+        resolve_threads(cfg.threads)
+    };
     let mut yuv = if enc_w != width || enc_h != height {
         let mut padded = std::mem::take(&mut ws.stage);
         pad_buf_into::<3>(&mut padded, rgb, width, height, enc_w, enc_h);
@@ -766,6 +771,7 @@ fn encode_rgb_wide(
                 conv_y,
                 conv_cb,
                 conv_cr,
+                conv_threads,
             )
         };
         ws.stage = padded;
@@ -783,6 +789,7 @@ fn encode_rgb_wide(
             conv_y,
             conv_cb,
             conv_cr,
+            conv_threads,
         )
     };
     yuv = yuv.with_display(width, height);
@@ -1410,6 +1417,8 @@ fn encode_rgb_tiled(
                 std::mem::take(&mut ws.conv_y),
                 std::mem::take(&mut ws.conv_cb),
                 std::mem::take(&mut ws.conv_cr),
+                // Grid cells already convert in parallel with each other.
+                1,
             )
         };
         ws.stage = tile;
