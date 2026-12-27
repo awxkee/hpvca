@@ -144,7 +144,6 @@ pub(crate) struct RdoqScratch {
     cost_coeff0: [f32; MAX_TB],
     cost_sig: [f32; MAX_TB],
     cost_group_sig: [f32; 64],
-    group_flags: [u8; 64],
 }
 
 /// Per-coefficient weights on RDOQ's distortion term, one table per TB
@@ -261,7 +260,6 @@ impl RdoqScratch {
             cost_coeff0: [0.0; MAX_TB],
             cost_sig: [0.0; MAX_TB],
             cost_group_sig: [0.0; 64],
-            group_flags: [0; 64],
         }
     }
 }
@@ -863,8 +861,38 @@ fn rdoq_disabled() -> bool {
     false
 }
 
+/// Two-bit CABAC context from coded groups in raster order. Shifting the
+/// current group to bit zero leaves zeroes below the bottom row, even for
+/// the 8×8 grid. The right edge still needs a check to prevent row wrap.
+#[inline]
+fn coded_group_neighbors(flags: u64, grid: usize, column: usize, side: usize) -> u8 {
+    let neighbors = flags >> grid;
+    let right = (column + 1 < side) & (neighbors & 2 != 0);
+    let below = neighbors & (1 << side) != 0;
+    u8::from(right) | (u8::from(below) << 1)
+}
+
 /// Rate-distortion optimized quantization for a committed luma or chroma mode.
 fn rdoq_with_sign_hiding_into(
+    tb: &RdoqTb<'_>,
+    is_luma: bool,
+    cbf_depth: usize,
+    ctx: &ContextSet,
+    levels: &mut [i16; MAX_TB],
+    scratch: &mut RdoqScratch,
+    check_only: bool,
+) -> bool {
+    // A 4×4 TB has exactly one coefficient group. Specializing just this
+    // common case removes the multi-group bookkeeping and fixes the scan
+    // and last-position table sizes without duplicating the search logic.
+    if tb.n == 4 {
+        rdoq_block::<true>(tb, is_luma, cbf_depth, ctx, levels, scratch, check_only)
+    } else {
+        rdoq_block::<false>(tb, is_luma, cbf_depth, ctx, levels, scratch, check_only)
+    }
+}
+
+fn rdoq_block<const FOUR: bool>(
     tb: &RdoqTb<'_>,
     is_luma: bool,
     cbf_depth: usize,
@@ -900,6 +928,8 @@ fn rdoq_with_sign_hiding_into(
         scaling,
         transform_skip,
     } = *tb;
+    debug_assert!(!FOUR || n == 4);
+    let n = if FOUR { 4 } else { n };
     let lambda = lambda * rdoq_lambda_scale();
     let weights = rdoq_weights_for(n, is_luma, scratch.perceptual);
     let single_sig_ctx = ctx.transform_skip_context && (transform_skip || ctx.transquant_bypass);
@@ -909,7 +939,6 @@ fn rdoq_with_sign_hiding_into(
     debug_assert_eq!(scan.len(), num_coeffs);
     debug_assert!(matches!(n, 4 | 8 | 16 | 32));
     let log2_size = n.trailing_zeros();
-    let num_groups = num_coeffs / GROUP_SIZE;
     let sb_side = n / 4;
     let sb_scan = crate::dct::sb_scan_for(log2_size, scan_idx);
 
@@ -951,7 +980,6 @@ fn rdoq_with_sign_hiding_into(
         cost_coeff0,
         cost_sig,
         cost_group_sig,
-        group_flags,
     } = scratch;
     #[cfg(any(
         all(target_arch = "aarch64", feature = "neon"),
@@ -1008,8 +1036,8 @@ fn rdoq_with_sign_hiding_into(
         .expect("the zero-block check found a rounded nonzero")
         .0;
     let mut base_cost = block_uncoded_cost;
-    let last_group = initial_last / GROUP_SIZE;
-    group_flags[..num_groups].fill(0);
+    let last_group = if FOUR { 0 } else { initial_last / GROUP_SIZE };
+
     // Persistent Rice adaptation seeds each coefficient group from the
     // running statistic instead of 0, read from the same bank the emitter
     // uses (see [`persistent_rice_seed`]). The statistic itself is not
@@ -1021,6 +1049,9 @@ fn rdoq_with_sign_hiding_into(
         0
     };
 
+    // One bit per 4×4 group in raster order, at most 8×8 groups.
+    // Each group is visited once, so a discarded group stays clear.
+    let mut group_flags = 0u64;
     let mut carry_c1 = 1i32;
 
     for group in (0..=last_group).rev() {
@@ -1030,23 +1061,20 @@ fn rdoq_with_sign_hiding_into(
         let group_start = group * GROUP_SIZE;
         let (sbx, sby) = sb_scan[group];
         let group_grid = sbx + sby * sb_side;
-        let right = sbx + 1 < sb_side && group_flags[group_grid + 1] != 0;
-        let below = sby + 1 < sb_side && group_flags[group_grid + sb_side] != 0;
-        let prev_csbf = right as u8 | ((below as u8) << 1);
+        let prev_csbf = coded_group_neighbors(group_flags, group_grid, sbx, sb_side);
 
         let ctx_set = level_context_set(group, is_luma, carry_c1 == 0);
         let mut rate = GroupRate::empty(rice);
         let mut group_sig_cost = 0.0;
         let mut group_coded_level_and_dist = 0.0;
         let mut group_uncoded_dist = 0.0;
-        let mut nz_before_pos0 = false;
-        let mut group_has_nonzero = false;
 
         let sig_indices = sig_contexts.group(group, prev_csbf);
-        let group_end = (group_start + GROUP_SIZE).min(initial_last + 1);
-        for (k, &pos) in positions[group_start..group_end].iter().enumerate().rev() {
+        let group_positions = &positions[group_start..group_start + GROUP_SIZE];
+        let active = (initial_last + 1 - group_start).min(GROUP_SIZE);
+        for k in (0..active).rev() {
             let scan_pos = group_start + k;
-            let pos = pos as usize;
+            let pos = usize::from(group_positions[k]);
             let (max_abs, dist0) = if batched {
                 (levels[pos] as u32, cost_coeff0[pos])
             } else {
@@ -1082,18 +1110,31 @@ fn rdoq_with_sign_hiding_into(
                 let rate = rate.level_bits(abs_level, ctx_set, ctx);
                 dist + sig1 + lambda * rate
             };
-            // A rounded one has only one coded candidate. A constant
-            // level lets the compiler simplify its bin count.
             // Zero wins ties with max, then max wins ties with max - 1.
             let cost_zero = dist0 + sig0;
-            let (best_level, best_cost) = if max_abs == 1 {
+            if max_abs == 1 {
+                // A unit level cannot reset c1 or increase the Rice parameter.
+                // Select its cost and advance the counters together, without
+                // branching on the result of the RD comparison.
                 let cost_one = coded(1);
-                if is_last | (cost_one < cost_zero) {
-                    (1, cost_one)
-                } else {
-                    (0, cost_zero)
+                let keep = is_last | (cost_one < cost_zero);
+                let level = i16::from(keep);
+                levels[pos] = if coeff[pos] < 0 { -level } else { level };
+                // The last-position search reads these only for kept levels.
+                cost_coeff[scan_pos] = cost_one;
+                if !batched {
+                    cost_coeff0[pos] = dist0;
                 }
-            } else {
+                let sig = if keep { sig1 } else { sig0 };
+                cost_sig[scan_pos] = sig;
+                base_cost += if keep { cost_one } else { cost_zero };
+                group_sig_cost += sig;
+                group_coded_level_and_dist += if keep { cost_one - sig1 } else { 0.0 };
+                group_uncoded_dist += if keep { dist0 } else { 0.0 };
+                rate.advance_unit(keep);
+                continue;
+            }
+            let (best_level, best_cost) = {
                 let cost_max = coded(max_abs);
                 let cost_min = coded(max_abs - 1);
                 let (level, cost) = if is_last | (max_abs >= 3) | (cost_max < cost_zero) {
@@ -1123,22 +1164,22 @@ fn rdoq_with_sign_hiding_into(
                 if !batched {
                     cost_coeff0[pos] = dist0;
                 }
-                group_has_nonzero = true;
                 group_coded_level_and_dist += best_cost - best_sig;
                 group_uncoded_dist += dist0;
-                nz_before_pos0 |= k != 0;
 
                 rate.advance(best_level, ctx.persistent_rice);
             }
         }
         carry_c1 = rate.c1;
+        // c1_idx counts all chosen nonzeros, even after the eighth flag.
+        let group_has_nonzero = rate.c1_idx != 0;
 
         if group == last_group {
-            group_flags[group_grid] = 1;
+            group_flags |= 1 << group_grid;
             continue;
         }
         if group == 0 {
-            group_flags[group_grid] = group_has_nonzero as u8;
+            group_flags |= u64::from(group_has_nonzero) << group_grid;
             continue;
         }
 
@@ -1152,13 +1193,12 @@ fn rdoq_with_sign_hiding_into(
         if !group_has_nonzero {
             base_cost += csbf0 - group_sig_cost;
             cost_group_sig[group] = csbf0;
-            group_flags[group_grid] = 0;
             continue;
         }
 
         // With an explicitly coded non-zero CG, coefficient zero is inferred
         // significant when no higher position in the group is significant.
-        if !nz_before_pos0 {
+        if rate.c1_idx == 1 && levels[group_positions[0] as usize] != 0 {
             base_cost -= cost_sig[group_start];
             group_sig_cost -= cost_sig[group_start];
             cost_sig[group_start] = 0.0;
@@ -1169,14 +1209,13 @@ fn rdoq_with_sign_hiding_into(
         if zero_group_cost < coded_group_cost {
             base_cost = zero_group_cost;
             cost_group_sig[group] = csbf0;
-            group_flags[group_grid] = 0;
-            for &pos in &positions[group_start..group_start + GROUP_SIZE] {
+            for &pos in group_positions {
                 levels[pos as usize] = 0;
             }
         } else {
             base_cost = coded_group_cost;
             cost_group_sig[group] = csbf1;
-            group_flags[group_grid] = 1;
+            group_flags |= 1 << group_grid;
         }
     }
 
@@ -1203,7 +1242,7 @@ fn rdoq_with_sign_hiding_into(
         base_cost -= cost_group_sig[group];
         let (sbx, sby) = sb_scan[group];
         let group_grid = sbx + sby * sb_side;
-        if group_flags[group_grid] == 0 {
+        if group_flags & (1 << group_grid) == 0 {
             continue;
         }
         let group_start = group * GROUP_SIZE;
@@ -2159,6 +2198,47 @@ mod tests {
     }
 
     #[test]
+    fn coded_group_neighbors_match_the_raster_grid() {
+        for side in [1, 2, 4, 8] {
+            for set in 0..side * side {
+                for grid in 0..side * side {
+                    let x = grid % side;
+                    let y = grid / side;
+                    let right = x + 1 < side && set == grid + 1;
+                    let below = y + 1 < side && set == grid + side;
+                    assert_eq!(
+                        coded_group_neighbors(1 << set, grid, x, side),
+                        u8::from(right) | (u8::from(below) << 1),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unit_decision_matches_general_rate_update() {
+        for c1 in 0..=3 {
+            for c1_idx in 0..16 {
+                for keep in [false, true] {
+                    let mut rate = GroupRate {
+                        c1,
+                        c1_idx,
+                        ..GroupRate::empty(3)
+                    };
+                    let mut expected = rate;
+                    if keep {
+                        expected.advance(1, true);
+                    }
+                    rate.advance_unit(keep);
+                    assert_eq!(rate.c1, expected.c1);
+                    assert_eq!(rate.c1_idx, expected.c1_idx);
+                    assert_eq!(rate.rice, expected.rice);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rdoq_zero_block_stays_zero() {
         let coeff = [0i32; MAX_TB];
         let scan = crate::dct::coeff_scan(3, 0);
@@ -2763,6 +2843,13 @@ impl GroupRate {
         bits
     }
 
+    /// A rejected unit costs no level bins and leaves the state unchanged.
+    #[inline]
+    fn advance_unit(&mut self, keep: bool) {
+        self.c1_idx += u32::from(keep);
+        self.c1 += i32::from(keep & (1..3).contains(&self.c1));
+    }
+
     #[inline]
     fn advance(&mut self, level: u32, persistent_rice: bool) {
         if level > 1 {
@@ -2870,7 +2957,7 @@ fn rd_sign_hiding_repair(
     let last_group = last / GROUP_SIZE;
     let sb_side = n / 4;
     let groups = &crate::dct::sb_scan_for(log2_size, scan_idx)[..=last_group];
-    let mut coded = [false; 64];
+    let mut coded = 0u64;
     let mut nonzero = [0u16; 64];
     // At most 64 groups. Repairing one can change the rate of its
     // neighbour, but cannot affect whether that neighbour needs repair.
@@ -2899,10 +2986,8 @@ fn rd_sign_hiding_repair(
         }
         // All scan orders visit right and lower neighbours first in reverse.
         let grid = sbx + sby * sb_side;
-        let right = sbx + 1 < sb_side && coded[grid + 1];
-        let below = sby + 1 < sb_side && coded[grid + sb_side];
-        prev_csbf[group] = u8::from(right) | (u8::from(below) << 1);
-        coded[grid] = mask != 0;
+        prev_csbf[group] = coded_group_neighbors(coded, grid, sbx, sb_side);
+        coded |= u64::from(mask != 0) << grid;
         // A level above one sets c1 to zero for the rest of the group.
         carry = i32::from(max <= 1);
     }
