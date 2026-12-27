@@ -220,6 +220,15 @@ pub(crate) trait CabacWriter {
     fn encode_bin(&mut self, bin_val: u8, ctx: &mut CtxModel);
     fn encode_bypass(&mut self, bin_val: u8);
 
+    /// Account for bypass bins whose values are immaterial to this sink.
+    #[inline]
+    fn count_bypass(&mut self, count: u32) {
+        debug_assert!(Self::COUNT_BYPASS_ONLY);
+        for _ in 0..count {
+            self.encode_bypass(0);
+        }
+    }
+
     /// Capture the sink's state so a speculatively coded region can be undone.
     fn snapshot(&self) -> Self::Snapshot;
     /// Restore a state captured by [`CabacWriter::snapshot`], discarding
@@ -259,6 +268,21 @@ impl CabacWriter for CabacEstimator {
     #[inline]
     fn encode_bypass(&mut self, _bin_val: u8) {
         self.bits += 1.0;
+    }
+
+    #[inline]
+    fn count_bypass(&mut self, count: u32) {
+        // Adding at most the current total crosses at most one power of
+        // two. Only that crossing can round. Below 2^23, adding another
+        // whole bit preserves the low mantissa bit used to break ties.
+        // Longer runs and very large totals keep the per-bin additions.
+        if count as f32 <= self.bits && self.bits < (1 << 22) as f32 {
+            self.bits += count as f32;
+        } else {
+            for _ in 0..count {
+                self.bits += 1.0;
+            }
+        }
     }
 
     #[inline]
@@ -688,6 +712,33 @@ impl CabacWriter for CabacEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_bypass_matches_individual_bins_at_rounding_boundaries() {
+        let check = |start: f32| {
+            let mut reference = CabacEstimator { bits: start };
+            for count in 0..=512 {
+                let mut batched = CabacEstimator { bits: start };
+                batched.count_bypass(count);
+                assert_eq!(
+                    batched.bits().to_bits(),
+                    reference.bits().to_bits(),
+                    "start={start}, count={count}"
+                );
+                reference.encode_bypass(0);
+            }
+        };
+        check(0.0);
+        check(0.3);
+        for exponent in 0..=24 {
+            let boundary = (1u32 << exponent) as f32;
+            // Exercise both tie directions on either side of a change in ULP.
+            for bits in boundary.to_bits() - 5..=boundary.to_bits() + 5 {
+                check(f32::from_bits(bits));
+            }
+            check(boundary - 0.25);
+        }
+    }
 
     #[test]
     fn terminate_produces_output() {
