@@ -737,13 +737,8 @@ fn encode_coeff_levels<W: CabacWriter>(
         0
     };
     let mut stat_pending = persistent;
-    // From the ninth level onward there are no flags to code the magnitude.
-    let mut pending = greater1 | (((1u32 << levels.len()) - 1) & !0xff);
-    while pending != 0 {
-        let c = pending.trailing_zeros() as usize;
-        pending &= pending - 1;
-        let base_level = 1 + u32::from(c < 8) + u32::from(c == first_g1_one);
-        let total = u32::from(levels[c].unsigned_abs());
+    let mut code_remainder = |level: i16, base_level: u32| {
+        let total = u32::from(level.unsigned_abs());
         let remaining = total - base_level;
         if W::COUNT_BYPASS_ONLY {
             bypass_bits += coeff_remaining_bin_count(remaining, rice);
@@ -772,12 +767,18 @@ fn encode_coeff_levels<W: CabacWriter>(
                 (rice + 1).min(4)
             };
         }
+    };
+    while greater1 != 0 {
+        let c = greater1.trailing_zeros() as usize;
+        greater1 &= greater1 - 1;
+        code_remainder(levels[c], 2 + u32::from(c == first_g1_one));
+    }
+    // From the ninth level onward every coefficient carries a remainder.
+    for &level in levels.iter().skip(8) {
+        code_remainder(level, 1);
     }
     if W::COUNT_BYPASS_ONLY {
-        // Keep the original f32 addition sequence across exponent changes.
-        for _ in 0..bypass_bits {
-            enc.encode_bypass(0);
-        }
+        enc.count_bypass(bypass_bits);
     }
 }
 

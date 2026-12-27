@@ -6020,23 +6020,34 @@ struct IntraModeCandidate {
     cost: f32,
 }
 
-/// Insert one RMD result into a fixed-size ascending candidate list.
-///
-/// HM retains eight modes for an 8×8 PU and three for a 16×16 PU when the MPM
-/// fast path is enabled. The list is tiny, so a branch-light insertion is both
-/// cheaper and more predictable than sorting all 35 modes.
+/// Stable insertion for the short, fixed-size SATD lists. Compare the
+/// original cost in every slot so the comparisons are independent. Once
+/// it wins a slot, shift the entire suffix, including any tied entries.
 #[inline]
-fn update_intra_candidate(candidates: &mut [IntraModeCandidate], mode: u8, cost: f32) {
-    let Some(pos) = candidates
-        .iter()
-        .position(|candidate| cost < candidate.cost)
-    else {
-        return;
-    };
-    for index in (pos + 1..candidates.len()).rev() {
-        candidates[index] = candidates[index - 1];
-    }
-    candidates[pos] = IntraModeCandidate { mode, cost };
+fn insert_by_cost<T: Copy, const N: usize>(
+    list: &mut [T; N],
+    mut candidate: T,
+    cost: impl Fn(&T) -> f32,
+) {
+    let new_cost = cost(&candidate);
+    *list = list.map(|old| {
+        if new_cost < cost(&old) {
+            core::mem::replace(&mut candidate, old)
+        } else {
+            old
+        }
+    });
+}
+
+#[inline]
+fn update_intra_candidate<const N: usize>(
+    candidates: &mut [IntraModeCandidate; N],
+    mode: u8,
+    cost: f32,
+) {
+    insert_by_cost(candidates, IntraModeCandidate { mode, cost }, |entry| {
+        entry.cost
+    });
 }
 
 #[inline]
@@ -6476,18 +6487,9 @@ fn encode_chroma_mode<W: CabacWriter>(enc: &mut W, ictx: &mut IntraModeContexts,
 #[inline]
 fn update_chroma_candidate(
     candidates: &mut [ChromaModeCandidate; 5],
-    mut candidate: ChromaModeCandidate,
+    candidate: ChromaModeCandidate,
 ) {
-    let Some(pos) = candidates
-        .iter()
-        .position(|entry| candidate.cost < entry.cost)
-    else {
-        return;
-    };
-    for index in (pos + 1..candidates.len()).rev() {
-        candidates[index] = candidates[index - 1];
-    }
-    core::mem::swap(&mut candidates[pos], &mut candidate);
+    insert_by_cost(candidates, candidate, |entry| entry.cost);
 }
 
 /// Decide whether the SATD winner is clear enough to commit directly or needs
@@ -11349,17 +11351,16 @@ fn encode_cu_nxn<W: CabacWriter>(
         }; 4];
         let mut tested = [false; 35];
         let lambda_mode = lambda.sqrt();
-        let mut test_mode = |mode: u8| -> Option<f32> {
+        let mut test_mode = |mode: u8, rmd: &mut [IntraModeCandidate; 4]| {
             let index = mode as usize;
             if tested[index] {
-                return None;
+                return;
             }
             tested[index] = true;
             predict(mode, &mut predictions[index], &mut scratch.angular);
             let cost = scratch.satd(&scratch.orig[..PU_LEN], &predictions[index], PU) as f32
                 + lambda_mode * estimated_luma_mode_bins(mode, &mpm) as f32;
-            update_intra_candidate(&mut rmd, mode, cost);
-            Some(cost)
+            update_intra_candidate(rmd, mode, cost);
         };
 
         // Four 4×4 PUs are reached only behind the conservative NxN gate, but a
@@ -11367,26 +11368,20 @@ fn encode_cu_nxn<W: CabacWriter>(
         // Sample the angular space at four-mode intervals, then refine ±1/±2
         // around the best coarse direction and always include every MPM.
         static COARSE_MODES: [u8; 11] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34];
-        let mut coarse_mode = 0u8;
-        let mut coarse_cost = f32::MAX;
         for mode in COARSE_MODES {
-            if let Some(cost) = test_mode(mode)
-                && cost < coarse_cost
-            {
-                coarse_cost = cost;
-                coarse_mode = mode;
-            }
+            test_mode(mode, &mut rmd);
         }
+        let coarse_mode = rmd[0].mode;
         if coarse_mode >= 2 {
             for delta in [-2i16, -1, 1, 2] {
                 let mode = coarse_mode as i16 + delta;
                 if (2..=34).contains(&mode) {
-                    let _ = test_mode(mode as u8);
+                    test_mode(mode as u8, &mut rmd);
                 }
             }
         }
         for &mode in &mpm {
-            let _ = test_mode(mode);
+            test_mode(mode, &mut rmd);
         }
 
         let mut best_mode = rmd[0].mode;
@@ -12372,7 +12367,9 @@ fn encode_cu<W: CabacWriter>(
         let cost =
             satd + RMD_MODE_BITS_WEIGHT * lambda_mode * estimated_luma_mode_bins(mode, &mpm) as f32;
         mode_costs[index] = cost;
-        update_intra_candidate(&mut rmd[..fast_mode_count], mode, cost);
+        // Keep insertion fixed-size. Only the first fast_mode_count
+        // entries are used for the subsequent RD search.
+        update_intra_candidate(&mut rmd, mode, cost);
         cost
     };
 
@@ -12390,7 +12387,7 @@ fn encode_cu<W: CabacWriter>(
     for mode in COARSE_MODES {
         let cost = test_mode(mode);
         if mode >= 2 {
-            update_intra_candidate(&mut coarse_directions[..refined_directions], mode, cost);
+            update_intra_candidate(&mut coarse_directions, mode, cost);
         }
     }
     for candidate in &coarse_directions[..refined_directions] {
@@ -12657,13 +12654,15 @@ fn encode_cu<W: CabacWriter>(
         if cost < best_rd_cost {
             best_rd_cost = cost;
             luma_mode = mode;
+            // The lossless tree generates its own residuals per leaf.
+            if lossless {
+                continue;
+            }
             // Current and best buffers form a two-slot cache. Swapping ownership
             // is constant-time and avoids copying 2–6 KiB every time the winner
             // changes; the old winner is simply overwritten by the next trial.
             core::mem::swap(&mut scratch.pred, &mut scratch.best_pred);
-            if lossless {
-                core::mem::swap(&mut scratch.residual, &mut scratch.best_residual);
-            } else if scratch.rdoq_in_loop {
+            if scratch.rdoq_in_loop {
                 // The unsplit trial uses these exact levels and contexts.
                 // Preserve the residual separately from the mode bits so
                 // its cost can be added in transform-tree syntax order.
@@ -12785,52 +12784,40 @@ fn encode_cu<W: CabacWriter>(
 
     let luma_log2_ts = lu.trailing_zeros();
     let luma_scan_idx = dct::scan_idx_for(luma_mode, luma_log2_ts, true, false);
-    let luma_scan = dct::coeff_scan(luma_log2_ts, luma_scan_idx);
-    // ── Unsplit luma: reconstruct into scratch (rec_y written only if it wins) ──
-    if lossless {
-        forward_lossless_rdpcm_into(
-            &scratch.best_residual[..num_luma],
-            lu,
-            implicit_rdpcm_mode(luma_mode, scratch.implicit_rdpcm),
-            &mut scratch.levels,
-        );
-    } else if scratch.rdoq_in_loop {
-        // The mode search used the same CBF depth and residual models.
-        // Only non-residual syntax has been emitted since the trial.
-        core::mem::swap(&mut scratch.levels, &mut scratch.best_levels);
+    // Only lossy coding compares this root TU with a split trial.
+    // The recursive lossless search below reconstructs its own winner.
+    let y_nz_unsplit = if lossless {
+        false
     } else {
-        let tb = crate::hevc_transform::RdoqTb {
-            coeff: &scratch.best_coeff,
-            n: lu,
-            qp,
-            bit_depth: bit_depth.bits(),
-            scan: luma_scan,
-            scan_idx: luma_scan_idx,
-            lambda,
-            scaling: scratch.tools.scaling.and_then(|s| s.table(lu, true)),
-            transform_skip: false,
-        };
-        crate::hevc_transform::rdoq_luma_with_sign_hiding_into(
-            &tb,
-            ctx,
-            &mut scratch.levels,
-            &mut scratch.rdoq,
-        );
-    }
-    let y_nz_unsplit = dct::scan_levels(
-        &scratch.levels,
-        &mut scratch.scanned[..num_luma],
-        luma_log2_ts,
-        luma_scan_idx,
-    );
-    if lossless {
-        for (dst, &residual) in scratch.inverse[..num_luma]
-            .iter_mut()
-            .zip(&scratch.best_residual[..num_luma])
-        {
-            *dst = residual;
+        if scratch.rdoq_in_loop {
+            // The mode search used the same CBF depth and residual models.
+            // Only non-residual syntax has been emitted since the trial.
+            core::mem::swap(&mut scratch.levels, &mut scratch.best_levels);
+        } else {
+            let tb = crate::hevc_transform::RdoqTb {
+                coeff: &scratch.best_coeff,
+                n: lu,
+                qp,
+                bit_depth: bit_depth.bits(),
+                scan: dct::coeff_scan(luma_log2_ts, luma_scan_idx),
+                scan_idx: luma_scan_idx,
+                lambda,
+                scaling: scratch.tools.scaling.and_then(|s| s.table(lu, true)),
+                transform_skip: false,
+            };
+            crate::hevc_transform::rdoq_luma_with_sign_hiding_into(
+                &tb,
+                ctx,
+                &mut scratch.levels,
+                &mut scratch.rdoq,
+            );
         }
-    } else {
+        let y_nz_unsplit = dct::scan_levels(
+            &scratch.levels,
+            &mut scratch.scanned[..num_luma],
+            luma_log2_ts,
+            luma_scan_idx,
+        );
         if scratch.rdoq_in_loop && y_nz_unsplit {
             core::mem::swap(&mut scratch.inverse, &mut scratch.best_residual);
         } else {
@@ -12839,14 +12826,15 @@ fn encode_cu<W: CabacWriter>(
         if ctx.cross_component {
             scratch.ccp_luma_res[..num_luma].copy_from_slice(&scratch.inverse[..num_luma]);
         }
-    }
-    intra::reconstruct_into(
-        &scratch.best_pred[..num_luma],
-        &scratch.inverse[..num_luma],
-        lu,
-        max_val,
-        &mut scratch.reconstructed,
-    );
+        intra::reconstruct_into(
+            &scratch.best_pred[..num_luma],
+            &scratch.inverse[..num_luma],
+            lu,
+            max_val,
+            &mut scratch.reconstructed,
+        );
+        y_nz_unsplit
+    };
     // ── Split luma (if allowed): reconstruct into rec_y + tu_tree, cost it ──────
     // commit_split_luma leaves scratch.reconstructed / scratch.scanned untouched,
     // so the unsplit candidate above survives for a possible rollback.
@@ -12968,32 +12956,6 @@ fn encode_cu<W: CabacWriter>(
         matches!(tu_layout, TuLayout::Split) && !chroma.is_monochrome() && !shared_chroma;
 
     if !chroma.is_monochrome() {
-        // Seed the not-yet-coded chroma region with source samples only for the
-        // first-pass 4:2:2 proxy. The lower stacked TB then sees a realistic
-        // above row without any transform work. Exact RDO immediately overwrites
-        // the region with each candidate's reconstructed upper TB.
-        if n_chroma_tb > 1 {
-            let seed_upper_tb = |src_plane: &[u16], rec_plane: &mut [u16]| {
-                for r in 0..ctb {
-                    let sy = (ch_row + r).min(src_ch - 1);
-                    let src_start = sy * src_cw + ch_col.min(src_cw - 1);
-                    let available = src_cw.saturating_sub(ch_col).min(ctb);
-                    let dst_start = (ch_row + r) * cw_stride + ch_col;
-                    let dst = &mut rec_plane[dst_start..dst_start + ctb];
-                    if available != 0 {
-                        dst[..available]
-                            .copy_from_slice(&src_plane[src_start..src_start + available]);
-                        let last = dst[available - 1];
-                        dst[available..].fill(last);
-                    } else {
-                        dst.fill(src_plane[sy * src_cw + src_cw - 1]);
-                    }
-                }
-            };
-            seed_upper_tb(src_cb, rec_cb);
-            seed_upper_tb(src_cr, rec_cr);
-        }
-
         debug_assert!(n_chroma_tb * n_ch <= 1024);
         // Extract each source chroma TB once. Proxy ranking, ambiguous-mode
         // trials and the committed winner all reuse these blocks instead of
@@ -13019,6 +12981,23 @@ fn encode_cu<W: CabacWriter>(
                 ctb,
                 &mut scratch.chroma_orig_cr[offset..offset + n_ch],
             );
+        }
+
+        // Seed the upper 4:2:2 TB from the same padded samples used by RDO.
+        // Lossy trials replace it before predicting the lower TB. In lossless
+        // mode these samples are already the exact reconstruction.
+        if n_chroma_tb > 1 {
+            for (orig, rec) in [
+                (&scratch.chroma_orig_cb, &mut *rec_cb),
+                (&scratch.chroma_orig_cr, &mut *rec_cr),
+            ] {
+                for (src, dst) in orig[..n_ch]
+                    .chunks_exact(ctb)
+                    .zip(rec[ch_row * cw_stride + ch_col..].chunks_mut(cw_stride))
+                {
+                    dst[..ctb].copy_from_slice(src);
+                }
+            }
         }
 
         let all_candidates = chroma_mode_candidates(luma_mode, chroma);
@@ -13201,10 +13180,10 @@ fn encode_cu<W: CabacWriter>(
             for t in 0..n_chroma_tb {
                 let sub_ch_row = ch_row + t * ctb;
                 let filt = is_444 && ctb > 4 && intra::should_filter_refs(mode, ctb);
-                // Only the lower 4:2:2 block sees candidate-dependent
-                // references from the just reconstructed upper block.
-                let ((bc0, ba, bl), (rc0, ra, rl)) = if t == 0 {
-                    proxy_refs[0]
+                // In lossless 4:2:2 the source-seeded upper block is the
+                // exact reconstruction for every candidate.
+                let ((bc0, ba, bl), (rc0, ra, rl)) = if t == 0 || lossless {
+                    proxy_refs[t]
                 } else {
                     intra::get_reference_samples_chroma_pair(
                         rec_cb,
@@ -13365,18 +13344,7 @@ fn encode_cu<W: CabacWriter>(
                     *nonzero =
                         dct::scan_levels(&scratch.levels, &mut zigzag[..n_ch], log2_ctb, scan_idx);
 
-                    if lossless {
-                        // Transquant bypass plus inverse RDPCM reproduces `orig`
-                        // exactly. Copy the source block directly into the reference
-                        // picture (needed by the lower 4:2:2 TB) and skip inverse
-                        // processing, reconstruction and an always-zero SSE pass.
-                        for (src_row, dst_row) in orig
-                            .chunks_exact(ctb)
-                            .zip(rec_plane[sub_ch_row * cw_stride + ch_col..].chunks_mut(cw_stride))
-                        {
-                            dst_row[..ctb].copy_from_slice(src_row);
-                        }
-                    } else {
+                    if !lossless {
                         let coded = *nonzero;
                         scratch.inverse_residual(ctb, chroma_qp, bit_depth.bits(), false, coded);
                         add_cross_component(
@@ -13396,6 +13364,11 @@ fn encode_cu<W: CabacWriter>(
                             distortion += block_sse(orig, &scratch.reconstructed[..n_ch], ctb);
                             if distortion >= cost_limit {
                                 return distortion;
+                            }
+                            // Only a following 4:2:2 TB needs trial pixels.
+                            // The winner is reconstructed after ranking.
+                            if t + 1 == n_chroma_tb {
+                                continue;
                             }
                         }
                         for (src_row, dst_row) in scratch.reconstructed[..n_ch]
@@ -13445,6 +13418,11 @@ fn encode_cu<W: CabacWriter>(
                     );
                 }
             }
+            // Cr can only add bits. Ties keep the previous candidate.
+            let partial = distortion + chroma_lambda * rate;
+            if partial >= cost_limit {
+                return partial;
+            }
             if ccp_coded {
                 rate += ccp_bits(&mut trial_ctx, 1);
             }
@@ -13464,11 +13442,7 @@ fn encode_cu<W: CabacWriter>(
         };
 
         let best_chroma = if full_rd_count == 1 {
-            let winner = ranked[0];
-            if !split_chroma_tree {
-                let _ = evaluate_chroma(winner, false, true, f32::MAX);
-            }
-            winner
+            ranked[0]
         } else {
             let mut winner = ranked[0];
             let mut best_cost = f32::MAX;
@@ -13479,11 +13453,14 @@ fn encode_cu<W: CabacWriter>(
                     winner = candidate;
                 }
             }
-            if !split_chroma_tree {
-                let _ = evaluate_chroma(winner, false, true, f32::MAX);
-            }
             winner
         };
+
+        // Recursive lossless and split chroma trees generate their
+        // own coefficients and reconstruction from the selected mode.
+        if !lossless && !split_chroma_tree {
+            let _ = evaluate_chroma(best_chroma, false, true, f32::MAX);
+        }
 
         chroma_tb_scan_idx = dct::scan_idx_for(best_chroma.pred_mode, log2_ctb, false, is_444);
         if matches!(tu_layout, TuLayout::Recursive) {
@@ -14790,6 +14767,26 @@ mod tests {
                 .array_windows::<2>()
                 .all(|pair| pair[0].cost <= pair[1].cost)
         );
+    }
+
+    #[test]
+    fn intra_shortlist_preserves_visit_order_across_ties() {
+        // Shift a tied pair down together, then tie at the cutoff.
+        let mut list = [IntraModeCandidate {
+            mode: 0,
+            cost: f32::MAX,
+        }; 4];
+        for (mode, cost) in [
+            (10, 2.0),
+            (6, 2.0),
+            (22, 1.0),
+            (14, 3.0),
+            (5, 1.0),
+            (2, 2.0),
+        ] {
+            update_intra_candidate(&mut list, mode, cost);
+        }
+        assert_eq!(list.map(|entry| entry.mode), [22, 5, 10, 6]);
     }
 
     #[test]
